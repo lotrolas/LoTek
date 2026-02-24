@@ -1,0 +1,205 @@
+#ifndef MODULOS_H
+#define MODULOS_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+// LOTEK BAKARREAN - Declaraciones unificadas de todos los módulos
+// Orden: 1) Sensores  2) RTC  3) Consignas  4) Interfaz (encoder)
+
+// =============================================================================
+// 1) SENSORES (DHT22, FC-28, ENS160, AHT21)
+// =============================================================================
+
+#define DHT_INTERIOR_PIN  4
+#define DHT_EXTERIOR_PIN  5
+#define DHT_TYPE          DHT22
+
+#define FC28_NUM          4
+#define FC28_MIN_RAW      1500   // inmerso en agua -> 100% humedad
+#define FC28_MAX_RAW      3500   // aire -> 0% humedad
+
+#define I2C_SDA           21
+#define I2C_SCL           22
+
+struct LecturaDHT {
+  float temperatura;
+  float humedad;
+  bool ok;
+};
+
+struct LecturaSuelo {
+  int valorRaw;       // 0-4095 (12-bit ADC)
+  int porcentaje;     // 0-100 (seco=0, húmedo=100)
+  bool ok;
+};
+
+struct LecturaAire {
+  float temp;
+  float humedad;
+  int aqi;            // Índice calidad aire 1-5
+  uint16_t eco2;       // eCO2 ppm
+  uint16_t tvoc;       // TVOC ppb
+  bool ok;
+};
+
+void SensoresCultivo_init();
+LecturaDHT leerDHTInterior();
+LecturaDHT leerDHTExterior();
+LecturaSuelo leerFC28(uint8_t indice);
+LecturaAire leerAire();
+
+// =============================================================================
+// 2) RTC DS3231
+// =============================================================================
+
+#define RTC_ISO_BUF_LEN  22
+
+bool RTC_init();
+bool RTC_estaOK();
+void RTC_obtener(uint16_t* anio, uint8_t* mes, uint8_t* dia,
+                 uint8_t* hora, uint8_t* minuto, uint8_t* segundo);
+void RTC_formatearISO(char* buf, size_t len);
+float RTC_temperaturaChip();
+void RTC_ajustar(uint16_t anio, uint8_t mes, uint8_t dia,
+                 uint8_t hora, uint8_t minuto, uint8_t segundo);
+void RTC_ajustarCompilacion();
+
+// =============================================================================
+// 3) CONSIGNAS Y AVISOS (consignas editables desde pantalla)
+// =============================================================================
+
+#define CONSIGNA_DEFAULT_TEMP_MIN  18.0f
+#define CONSIGNA_DEFAULT_TEMP_MAX  28.0f
+#define CONSIGNA_DEFAULT_HUM_MIN   40.0f
+#define CONSIGNA_DEFAULT_HUM_MAX   70.0f
+#define CONSIGNA_DEFAULT_CO2_MAX   1200.0f
+
+struct AvisosEstado {
+  bool tempAlta;
+  bool tempBaja;
+  bool humAlta;
+  bool humBaja;
+  bool alguno() const { return tempAlta || tempBaja || humAlta || humBaja; }
+};
+
+void Avisos_evaluar(const LecturaDHT& interior, AvisosEstado* estado = nullptr);
+
+// Consignas: get/set para poder editarlas en la pantalla (vista 3)
+float Consignas_getTempMin();
+float Consignas_getTempMax();
+float Consignas_getHumMin();
+float Consignas_getHumMax();
+void Consignas_setTempMin(float v);
+void Consignas_setTempMax(float v);
+void Consignas_setHumMin(float v);
+void Consignas_setHumMax(float v);
+float Consignas_getCO2Max();
+void Consignas_setCO2Max(float v);
+
+// =============================================================================
+// 4) INTERFAZ USUARIO (encoder KY-040)
+// =============================================================================
+
+#define ENCODER_CLK  18
+#define ENCODER_DT   19
+#define ENCODER_SW   23
+
+void Encoder_init();
+int Encoder_leeRotacion();
+bool Encoder_botonPulsado();
+bool Encoder_botonLargoPulsado();
+
+// =============================================================================
+// 5) PANTALLA GMG12864-06D (ST7565) — tres visualizaciones con KY-040
+// =============================================================================
+
+#define LCD_SCLK  12
+#define LCD_SDA   13
+#define LCD_CS    14
+#define LCD_DC    27
+#define LCD_RST   26
+
+#define PANTALLA_VISTA_INICIO     0   // Inicio: sensorica actual
+#define PANTALLA_VISTA_MENU       1   // Menu principal de navegacion
+#define PANTALLA_VISTA_CONSIGNAS  2   // Editar consignas
+#define PANTALLA_VISTA_AVISOS     3   // Historial de avisos
+#define PANTALLA_VISTA_ACTUADORES 4   // Ajustes actuadores
+#define PANTALLA_VISTA_RTC        5   // Configuracion fecha/hora
+#define PANTALLA_NUM_VISTAS       6
+
+#define PANTALLA_AVISOS_MAX      20  // Tamaño del buffer circular de avisos
+
+enum TipoAviso { AVISO_TEMP_ALTA = 0, AVISO_TEMP_BAJA, AVISO_HUM_ALTA, AVISO_HUM_BAJA, AVISO_NUM };
+
+struct AvisoRegistrado {
+  uint8_t tipo;   // TipoAviso
+  char fecha[RTC_ISO_BUF_LEN];
+};
+
+void Pantalla_init();
+void Pantalla_setVista(int vista);
+int Pantalla_getVista();
+void Pantalla_actualizar(const LecturaDHT* interior, const LecturaDHT* exterior,
+                         const LecturaSuelo* suelo, const LecturaAire* aire);
+void Pantalla_registrarAviso(uint8_t tipoAviso);
+void Pantalla_scrollAvisos(int delta);
+
+// Vista Consignas: índice de consigna seleccionada (0=Tmin, 1=Tmax, 2=Hmin, 3=Hmax)
+int Pantalla_getConsignaSeleccionada();
+void Pantalla_setConsignaSeleccionada(int indice);
+void Pantalla_incConsignaValor(int delta);
+int Pantalla_getMenuSeleccionada();
+void Pantalla_incMenuSeleccion(int delta);
+
+// =============================================================================
+// 6) ACTUADORES (relés inalámbricos — módulos ESP8266 ESP-01S por WiFi)
+// =============================================================================
+
+// Misma red WiFi que la ESP32. Cada módulo ESP-01S con relé tiene su IP (asignada por el router o DHCP estático).
+#define RELAY_VENTILADOR_IP     "192.168.1.101"   // 1) Ventilador: bajar T / bajar H
+#define RELAY_HUMIDIFICADOR_IP  "192.168.1.102"   // 2) Humidificador: subir H
+#define RELAY_INTRACTOR_IP      "192.168.1.103"   // 3) Intractor: meter aire exterior (si T ext < T int y T alta o CO2 alto)
+#define RELAY_EXTRACTOR_IP      "192.168.1.104"   // 4) Extractor: expulsar aire caliente (T alta o CO2 alto)
+#define RELAY_PORT              80
+#define ACTUADOR_HYST_TEMP      1.0f              // Histéresis temperatura (°C)
+#define ACTUADOR_HYST_HUM       5.0f              // Histéresis humedad (%)
+#define ACTUADOR_HYST_CO2       100.0f            // Histéresis eCO2 (ppm) para intractor/extractor
+
+void Actuadores_init();
+// Evalúa consignas + interior, exterior y aire (eCO2); envía ON/OFF a los cuatro relés por WiFi.
+void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire);
+
+// =============================================================================
+// 7) RED (WiFi + servidor web para móvil)
+// =============================================================================
+
+#define WIFI_SSID       "TU_WIFI"      // Cambiar por tu SSID
+#define WIFI_PASSWORD   "TU_PASSWORD"  // Cambiar por tu contraseña
+#define WEB_SERVER_PORT 80
+#define MDNS_HOSTNAME   "lotek-bakarrean"
+
+// Login: solo quien conozca la contraseña puede ver datos y (en el futuro) usar actuadores.
+// La contraseña NUNCA se guarda en claro: se guarda su hash SHA-256 (64 caracteres hex).
+// Generar hash: python -c "import hashlib; print(hashlib.sha256(b'tu_password').hexdigest())"
+#define WEB_USERNAME        "admin"
+#define WEB_PASSWORD_HASH  "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"  // hash de ""; sustituir por hash de tu contraseña
+#define SESSION_TIMEOUT_SEC (24 * 3600)  // Sesión válida 24 h
+#define WEB_MAX_SESSIONS    2             // Máximo de sesiones simultáneas (p. ej. móvil + tablet)
+
+// Snapshot de todas las lecturas para la API / página web
+struct DatosCultivoWeb {
+  LecturaDHT interior;
+  LecturaDHT exterior;
+  LecturaSuelo suelo[FC28_NUM];
+  LecturaAire aire;
+  AvisosEstado avisos;
+  char fecha[RTC_ISO_BUF_LEN];
+};
+
+void Red_init();
+bool Red_estaConectada();
+void Red_actualizarDatos(const DatosCultivoWeb* datos);
+void Red_servir();
+
+#endif // MODULOS_H

@@ -1,0 +1,6 @@
+-xc++
+-Iinclude
+-Isrc
+-DESP_PLATFORM
+-DARDUINO=10819
+-DESP32

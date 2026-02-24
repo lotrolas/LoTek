@@ -1,0 +1,982 @@
+// LOTEK BAKARREAN - Implementaciones unificadas de todos los módulos
+// Orden: 1) Sensores  2) RTC  3) Consignas  4) Interfaz (encoder)
+
+
+#include "Modulos.h"
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <DHT.h>
+#include <ScioSense_ENS160.h>
+#include <Adafruit_AHTX0.h>
+#include <RTClib.h>
+#include <U8g2lib.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <ArduinoJson.h>
+#include "mbedtls/md.h"
+#include "esp_random.h"
+#include <string.h>
+#include <math.h>
+
+// =============================================================================
+// 1) SENSORES (DHT22, FC-28, ENS160, AHT21)
+// =============================================================================
+
+static DHT dhtInterior(DHT_INTERIOR_PIN, DHT_TYPE);
+static DHT dhtExterior(DHT_EXTERIOR_PIN, DHT_TYPE);
+static ScioSense_ENS160 ens160;
+static Adafruit_AHTX0 aht21;
+static const uint8_t FC28_PINS[FC28_NUM] = { 34, 35, 36, 39 };
+
+static LecturaDHT leerDHT(DHT& dht) {
+  LecturaDHT r = { NAN, NAN, false };
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (!isnan(h) && !isnan(t)) {
+    r.temperatura = t;
+    r.humedad = h;
+    r.ok = true;
+  }
+  return r;
+}
+
+void SensoresCultivo_init() {
+  Wire.begin(I2C_SDA, I2C_SCL);
+  dhtInterior.begin();
+  dhtExterior.begin();
+  for (int i = 0; i < FC28_NUM; i++)
+    pinMode(FC28_PINS[i], INPUT);
+  ens160.begin();
+  ens160.setMode(ENS160_OPMODE_STD);
+  aht21.begin();
+}
+
+LecturaDHT leerDHTInterior() {
+  return leerDHT(dhtInterior);
+}
+
+LecturaDHT leerDHTExterior() {
+  return leerDHT(dhtExterior);
+}
+
+LecturaSuelo leerFC28(uint8_t indice) {
+  LecturaSuelo r = { 0, 0, true };
+  if (indice >= FC28_NUM) {
+    r.ok = false;
+    return r;
+  }
+  uint8_t pin = FC28_PINS[indice];
+  r.valorRaw = analogRead(pin);
+  r.porcentaje = constrain(
+    map(r.valorRaw, FC28_MAX_RAW, FC28_MIN_RAW, 0, 100), 0, 100);
+  return r;
+}
+
+LecturaAire leerAire() {
+  LecturaAire r = { NAN, NAN, 0, 0, 0, false };
+  sensors_event_t humidity, temp;
+  if (!aht21.getEvent(&humidity, &temp))
+    return r;
+  r.temp = temp.temperature;
+  r.humedad = humidity.relative_humidity;
+  ens160.set_envdata(r.temp, r.humedad);
+  if (ens160.measure()) {
+    r.aqi = ens160.getAQI();
+    r.eco2 = ens160.geteCO2();
+    r.tvoc = ens160.getTVOC();
+    r.ok = true;
+  }
+  return r;
+}
+
+// =============================================================================
+// 2) RTC DS3231
+// =============================================================================
+
+static RTC_DS3231 rtc;
+static bool rtcOk = false;
+
+bool RTC_init() {
+  rtcOk = rtc.begin();
+  if (rtcOk && rtc.lostPower())
+    RTC_ajustarCompilacion();
+  return rtcOk;
+}
+
+bool RTC_estaOK() {
+  if (!rtcOk) return false;
+  DateTime n = rtc.now();
+  return n.isValid();
+}
+
+void RTC_obtener(uint16_t* anio, uint8_t* mes, uint8_t* dia,
+                 uint8_t* hora, uint8_t* minuto, uint8_t* segundo) {
+  DateTime n = rtc.now();
+  if (anio)   *anio   = n.year();
+  if (mes)   *mes   = n.month();
+  if (dia)   *dia   = n.day();
+  if (hora)  *hora  = n.hour();
+  if (minuto) *minuto = n.minute();
+  if (segundo) *segundo = n.second();
+}
+
+void RTC_formatearISO(char* buf, size_t len) {
+  if (!buf || len < RTC_ISO_BUF_LEN) return;
+  DateTime n = rtc.now();
+  snprintf(buf, len, "%04u-%02u-%02u %02u:%02u:%02u",
+           (unsigned)n.year(), (unsigned)n.month(), (unsigned)n.day(),
+           (unsigned)n.hour(), (unsigned)n.minute(), (unsigned)n.second());
+}
+
+float RTC_temperaturaChip() {
+  return rtc.getTemperature();
+}
+
+void RTC_ajustar(uint16_t anio, uint8_t mes, uint8_t dia,
+                 uint8_t hora, uint8_t minuto, uint8_t segundo) {
+  rtc.adjust(DateTime(anio, mes, dia, hora, minuto, segundo));
+}
+
+void RTC_ajustarCompilacion() {
+  rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+}
+
+// =============================================================================
+// 3) CONSIGNAS Y AVISOS (variables editables desde pantalla)
+// =============================================================================
+
+static float consigna_temp_min = CONSIGNA_DEFAULT_TEMP_MIN;
+static float consigna_temp_max = CONSIGNA_DEFAULT_TEMP_MAX;
+static float consigna_hum_min = CONSIGNA_DEFAULT_HUM_MIN;
+static float consigna_hum_max = CONSIGNA_DEFAULT_HUM_MAX;
+static float consigna_co2_max = CONSIGNA_DEFAULT_CO2_MAX;
+
+float Consignas_getTempMin() { return consigna_temp_min; }
+float Consignas_getTempMax() { return consigna_temp_max; }
+float Consignas_getHumMin() { return consigna_hum_min; }
+float Consignas_getHumMax() { return consigna_hum_max; }
+float Consignas_getCO2Max() { return consigna_co2_max; }
+void Consignas_setTempMin(float v) { consigna_temp_min = v; }
+void Consignas_setTempMax(float v) { consigna_temp_max = v; }
+void Consignas_setHumMin(float v) { consigna_hum_min = v; }
+void Consignas_setHumMax(float v) { consigna_hum_max = v; }
+void Consignas_setCO2Max(float v) { consigna_co2_max = (v < 400.0f) ? 400.0f : ((v > 5000.0f) ? 5000.0f : v); }
+
+void Avisos_evaluar(const LecturaDHT& interior, AvisosEstado* estado) {
+  if (estado) {
+    estado->tempAlta = false;
+    estado->tempBaja = false;
+    estado->humAlta = false;
+    estado->humBaja = false;
+  }
+  if (!interior.ok)
+    return;
+  float t = interior.temperatura;
+  float h = interior.humedad;
+
+  if (t > consigna_temp_max) {
+    Serial.print(F("*** AVISO: Temperatura interior por encima del máximo ("));
+    Serial.print(t, 1);
+    Serial.print(F(" > "));
+    Serial.print(consigna_temp_max, 1);
+    Serial.println(F(" °C)"));
+    if (estado) estado->tempAlta = true;
+  }
+  if (t < consigna_temp_min) {
+    Serial.print(F("*** AVISO: Temperatura interior por debajo del mínimo ("));
+    Serial.print(t, 1);
+    Serial.print(F(" < "));
+    Serial.print(consigna_temp_min, 1);
+    Serial.println(F(" °C)"));
+    if (estado) estado->tempBaja = true;
+  }
+  if (h > consigna_hum_max) {
+    Serial.print(F("*** AVISO: Humedad interior por encima del máximo ("));
+    Serial.print(h, 1);
+    Serial.print(F(" > "));
+    Serial.print(consigna_hum_max, 1);
+    Serial.println(F(" %)"));
+    if (estado) estado->humAlta = true;
+  }
+  if (h < consigna_hum_min) {
+    Serial.print(F("*** AVISO: Humedad interior por debajo del mínimo ("));
+    Serial.print(h, 1);
+    Serial.print(F(" < "));
+    Serial.print(consigna_hum_min, 1);
+    Serial.println(F(" %)"));
+    if (estado) estado->humBaja = true;
+  }
+}
+
+// =============================================================================
+// 4) INTERFAZ USUARIO (encoder KY-040 con interrupciones)
+// =============================================================================
+
+static volatile int encoderDelta = 0;
+static volatile bool buttonFlag = false;
+static volatile bool buttonLongFlag = false;
+static volatile bool buttonPressActive = false;
+static const uint32_t ENCODER_DEBOUNCE_US = 300;
+static const uint32_t BOTON_DEBOUNCE_US = 80000;
+static const uint32_t BOTON_LONG_PRESS_US = 700000;
+static volatile uint32_t lastEncoderUs = 0;
+static volatile uint32_t lastBotonUs = 0;
+static volatile uint32_t botonPressStartUs = 0;
+
+void IRAM_ATTR isrEncoder() {
+  uint32_t ahora = micros();
+  if (ahora - lastEncoderUs < ENCODER_DEBOUNCE_US)
+    return;
+  lastEncoderUs = ahora;
+  int dt = digitalRead(ENCODER_DT);
+  if (dt == HIGH)
+    encoderDelta++;
+  else
+    encoderDelta--;
+}
+
+void IRAM_ATTR isrBoton() {
+  uint32_t ahora = micros();
+  if (ahora - lastBotonUs < BOTON_DEBOUNCE_US)
+    return;
+  lastBotonUs = ahora;
+  int sw = digitalRead(ENCODER_SW);
+  if (sw == LOW) {
+    buttonPressActive = true;
+    botonPressStartUs = ahora;
+  } else {
+    if (buttonPressActive) {
+      uint32_t dur = ahora - botonPressStartUs;
+      if (dur >= BOTON_LONG_PRESS_US)
+        buttonLongFlag = true;
+      else
+        buttonFlag = true;
+      buttonPressActive = false;
+    }
+  }
+}
+
+void Encoder_init() {
+  pinMode(ENCODER_CLK, INPUT_PULLUP);
+  pinMode(ENCODER_DT, INPUT_PULLUP);
+  pinMode(ENCODER_SW, INPUT_PULLUP);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_CLK), isrEncoder, FALLING);
+  attachInterrupt(digitalPinToInterrupt(ENCODER_SW), isrBoton, CHANGE);
+}
+
+int Encoder_leeRotacion() {
+  noInterrupts();
+  int d = encoderDelta;
+  encoderDelta = 0;
+  interrupts();
+  return d;
+}
+
+bool Encoder_botonPulsado() {
+  noInterrupts();
+  bool f = buttonFlag;
+  buttonFlag = false;
+  interrupts();
+  return f;
+}
+
+bool Encoder_botonLargoPulsado() {
+  noInterrupts();
+  bool f = buttonLongFlag;
+  buttonLongFlag = false;
+  interrupts();
+  return f;
+}
+
+// =============================================================================
+// 5) PANTALLA GMG12864-06D (ST7565) — tres visualizaciones
+// =============================================================================
+
+// Nota: algunos GMG12864-06D se comportan mejor con init "ERC12864" que con "EA_DOGM128".
+static U8G2_ST7565_ERC12864_F_4W_SW_SPI u8g2(U8G2_R0, LCD_SCLK, LCD_SDA, LCD_CS, LCD_DC, LCD_RST);
+static int pantallaVista = PANTALLA_VISTA_INICIO;
+static int pantallaScrollAvisos = 0;
+static int pantallaConsignaSeleccionada = 0;
+static int pantallaMenuSeleccionada = 0;
+// Ajuste fino de geometría para evitar recortes en algunos módulos ST7565.
+static const int LCD_X_OFFSET = 0;
+static const int LCD_Y_MAX_TEXT = 60;
+
+static AvisoRegistrado avisosBuffer[PANTALLA_AVISOS_MAX];
+static int avisosCount = 0;
+static int avisosHead = 0;
+
+static void drawText(int x, int y, const char* s) {
+  if (!s) return;
+  if (y > LCD_Y_MAX_TEXT) y = LCD_Y_MAX_TEXT;
+  u8g2.drawStr(x + LCD_X_OFFSET, y, s);
+}
+
+void Pantalla_init() {
+  u8g2.begin();
+  u8g2.setFlipMode(0);
+  u8g2.setContrast(0x2E);
+  u8g2.setFont(u8g2_font_6x10_tf);
+  u8g2.clearBuffer();
+  u8g2.sendBuffer();
+  memset(avisosBuffer, 0, sizeof(avisosBuffer));
+}
+
+void Pantalla_setVista(int vista) {
+  if (vista >= 0 && vista < PANTALLA_NUM_VISTAS)
+    pantallaVista = vista;
+  if (vista == PANTALLA_VISTA_AVISOS)
+    pantallaScrollAvisos = 0;
+  if (vista == PANTALLA_VISTA_CONSIGNAS)
+    pantallaConsignaSeleccionada = 0;
+  if (vista == PANTALLA_VISTA_MENU)
+    pantallaMenuSeleccionada = 0;
+}
+
+int Pantalla_getVista() { return pantallaVista; }
+
+void Pantalla_registrarAviso(uint8_t tipoAviso) {
+  if (tipoAviso >= AVISO_NUM) return;
+  int idx = avisosHead % PANTALLA_AVISOS_MAX;
+  avisosBuffer[idx].tipo = tipoAviso;
+  RTC_formatearISO(avisosBuffer[idx].fecha, RTC_ISO_BUF_LEN);
+  avisosHead++;
+  if (avisosCount < PANTALLA_AVISOS_MAX) avisosCount++;
+}
+
+void Pantalla_scrollAvisos(int delta) {
+  pantallaScrollAvisos += delta;
+  int maxScroll = (avisosCount > 6) ? (avisosCount - 6) : 0;
+  if (pantallaScrollAvisos > maxScroll) pantallaScrollAvisos = maxScroll;
+  if (pantallaScrollAvisos < 0) pantallaScrollAvisos = 0;
+}
+
+int Pantalla_getConsignaSeleccionada() { return pantallaConsignaSeleccionada; }
+void Pantalla_setConsignaSeleccionada(int indice) {
+  if (indice >= 0 && indice <= 4) pantallaConsignaSeleccionada = indice;
+}
+
+int Pantalla_getMenuSeleccionada() { return pantallaMenuSeleccionada; }
+void Pantalla_incMenuSeleccion(int delta) {
+  if (delta == 0) return;
+  pantallaMenuSeleccionada += (delta > 0 ? 1 : -1);
+  if (pantallaMenuSeleccionada < 0) pantallaMenuSeleccionada = 3;
+  if (pantallaMenuSeleccionada > 3) pantallaMenuSeleccionada = 0;
+}
+
+void Pantalla_incConsignaValor(int delta) {
+  float v;
+  switch (pantallaConsignaSeleccionada) {
+    case 0:
+      v = Consignas_getTempMin() + 0.5f * delta;
+      Consignas_setTempMin(v < 5.0f ? 5.0f : (v > 35.0f ? 35.0f : v));
+      break;
+    case 1:
+      v = Consignas_getTempMax() + 0.5f * delta;
+      Consignas_setTempMax(v < 10.0f ? 10.0f : (v > 40.0f ? 40.0f : v));
+      break;
+    case 2:
+      v = Consignas_getHumMin() + 1.0f * delta;
+      Consignas_setHumMin(v < 0.0f ? 0.0f : (v > 99.0f ? 99.0f : v));
+      break;
+    case 3:
+      v = Consignas_getHumMax() + 1.0f * delta;
+      Consignas_setHumMax(v < 1.0f ? 1.0f : (v > 100.0f ? 100.0f : v));
+      break;
+    case 4:
+      v = Consignas_getCO2Max() + 50.0f * delta;
+      Consignas_setCO2Max(v);
+      break;
+  }
+}
+
+static void dibujarVistaEstado(const LecturaDHT* interior, const LecturaDHT* exterior,
+                               const LecturaSuelo* suelo, const LecturaAire* aire) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  drawText(0, 10, "LOTEK BAKARREAN");
+  char buf[24];
+  drawText(0, 24, "Int:");
+  if (interior && interior->ok) {
+    snprintf(buf, sizeof(buf), "%.1fC %.0f%%", interior->temperatura, interior->humedad);
+    drawText(36, 24, buf);
+  } else drawText(36, 24, "--");
+  drawText(0, 38, "Ext:");
+  if (exterior && exterior->ok) {
+    snprintf(buf, sizeof(buf), "%.1fC %.0f%%", exterior->temperatura, exterior->humedad);
+    drawText(36, 38, buf);
+  } else drawText(36, 38, "--");
+  drawText(0, 52, "Suelo:");
+  if (suelo && suelo[0].ok) {
+    snprintf(buf, sizeof(buf), "%d%%", suelo[0].porcentaje);
+    drawText(42, 52, buf);
+  }
+  drawText(0, 60, "Aire:");
+  if (aire && aire->ok) {
+    snprintf(buf, sizeof(buf), "AQI%d eCO2%u", aire->aqi, (unsigned)aire->eco2);
+    drawText(36, 60, buf);
+  } else drawText(36, 60, "--");
+  u8g2.sendBuffer();
+}
+
+static void dibujarVistaMenu() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  drawText(0, 10, "--- Menu principal ---");
+  const char* items[4] = {
+    "Consignas",
+    "Avisos",
+    "Actuadores",
+    "Fecha/Hora"
+  };
+  for (int i = 0; i < 4; i++) {
+    int y = 24 + i * 10;
+    if (i == pantallaMenuSeleccionada) drawText(0, y, ">");
+    drawText(8, y, items[i]);
+  }
+  u8g2.setFont(u8g2_font_5x7_tf);
+  drawText(0, 60, "Pulsar: entrar  Largo: inicio");
+  u8g2.sendBuffer();
+}
+
+static const char* avisoTexto(uint8_t tipo) {
+  switch (tipo) {
+    case AVISO_TEMP_ALTA: return "T>max";
+    case AVISO_TEMP_BAJA: return "T<min";
+    case AVISO_HUM_ALTA:  return "H>max";
+    case AVISO_HUM_BAJA:  return "H<min";
+    default: return "?";
+  }
+}
+
+static void dibujarVistaAvisos() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  drawText(0, 10, "--- Historial avisos ---");
+  if (avisosCount == 0) {
+    drawText(0, 32, "Sin avisos");
+    u8g2.sendBuffer();
+    return;
+  }
+  for (int row = 0; row < 5; row++) {
+    int logical = pantallaScrollAvisos + row;
+    if (logical >= avisosCount) break;
+    int idx = (avisosHead - 1 - logical + PANTALLA_AVISOS_MAX) % PANTALLA_AVISOS_MAX;
+    int y = 22 + row * 10;
+    drawText(0, y, avisosBuffer[idx].fecha);
+    drawText(90, y, avisoTexto(avisosBuffer[idx].tipo));
+  }
+  u8g2.sendBuffer();
+}
+
+static void dibujarVistaConsignas() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  drawText(0, 10, "--- Consignas ---");
+  char buf[28];
+  const char* pref[] = { "Tmin", "Tmax", "Hmin", "Hmax", "CO2" };
+  for (int i = 0; i < 5; i++) {
+    int y = 22 + i * 10;
+    if (i == pantallaConsignaSeleccionada)
+      drawText(0, y, ">");
+    if (i < 4) {
+      float v = i == 0 ? Consignas_getTempMin() : i == 1 ? Consignas_getTempMax() : i == 2 ? Consignas_getHumMin() : Consignas_getHumMax();
+      snprintf(buf, sizeof(buf), "%s %.1f", pref[i], (double)v);
+      drawText(8, y, buf);
+      drawText(i < 2 ? 70 : 72, y, i < 2 ? "C" : "%");
+    } else {
+      snprintf(buf, sizeof(buf), "CO2 %.0f ppm", (double)Consignas_getCO2Max());
+      drawText(8, y, buf);
+    }
+  }
+  // En algunos ST7565 la zona baja recorta 2-3 filas; usamos fuente más compacta y subimos baseline.
+  u8g2.setFont(u8g2_font_5x7_tf);
+  drawText(0, 58, "Gira:valor Pulsar:sig");
+  u8g2.sendBuffer();
+}
+
+static void dibujarVistaActuadores() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  drawText(0, 10, "--- Ajustes actuadores ---");
+  drawText(0, 26, "Proxima version:");
+  drawText(0, 38, "histeresis/forzado");
+  u8g2.setFont(u8g2_font_5x7_tf);
+  drawText(0, 60, "Largo: inicio");
+  u8g2.sendBuffer();
+}
+
+static void dibujarVistaRTC() {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_6x10_tf);
+  drawText(0, 10, "--- Fecha y hora ---");
+  char buf[RTC_ISO_BUF_LEN];
+  if (RTC_estaOK()) {
+    RTC_formatearISO(buf, sizeof(buf));
+    drawText(0, 28, buf);
+  } else {
+    drawText(0, 28, "RTC no disponible");
+  }
+  drawText(0, 44, "Proxima: ajuste manual");
+  u8g2.setFont(u8g2_font_5x7_tf);
+  drawText(0, 60, "Largo: inicio");
+  u8g2.sendBuffer();
+}
+
+void Pantalla_actualizar(const LecturaDHT* interior, const LecturaDHT* exterior,
+                         const LecturaSuelo* suelo, const LecturaAire* aire) {
+  switch (pantallaVista) {
+    case PANTALLA_VISTA_INICIO:
+      dibujarVistaEstado(interior, exterior, suelo, aire);
+      break;
+    case PANTALLA_VISTA_MENU:
+      dibujarVistaMenu();
+      break;
+    case PANTALLA_VISTA_AVISOS:
+      dibujarVistaAvisos();
+      break;
+    case PANTALLA_VISTA_CONSIGNAS:
+      dibujarVistaConsignas();
+      break;
+    case PANTALLA_VISTA_ACTUADORES:
+      dibujarVistaActuadores();
+      break;
+    case PANTALLA_VISTA_RTC:
+      dibujarVistaRTC();
+      break;
+    default:
+      dibujarVistaEstado(interior, exterior, suelo, aire);
+      break;
+  }
+}
+
+// =============================================================================
+// 6) ACTUADORES (relés inalámbricos ESP8266 por WiFi)
+// =============================================================================
+
+static WiFiClient relayClient;
+static bool ventiladorOn = false;
+static bool humidificadorOn = false;
+static bool intractorOn = false;
+static bool extractorOn = false;
+
+static bool enviarRelay(const char* ip, int port, bool on) {
+  if (!relayClient.connect(ip, port, 2000)) return false;
+  relayClient.print(on ? F("GET /on HTTP/1.0\r\nHost: r\r\n\r\n") : F("GET /off HTTP/1.0\r\nHost: r\r\n\r\n"));
+  unsigned long t = millis();
+  while (relayClient.connected() && (millis() - t < 1500))
+    if (relayClient.available()) relayClient.read();
+  relayClient.stop();
+  return true;
+}
+
+void Actuadores_init() {
+  ventiladorOn = false;
+  humidificadorOn = false;
+  intractorOn = false;
+  extractorOn = false;
+}
+
+void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire) {
+  if (!Red_estaConectada() || !interior.ok) return;
+  float t = interior.temperatura;
+  float h = interior.humedad;
+  float tExt = exterior.ok ? exterior.temperatura : t;
+  uint16_t eco2 = aire.ok ? aire.eco2 : 0;
+  float tMax = Consignas_getTempMax();
+  float tMin = Consignas_getTempMin();
+  float hMin = Consignas_getHumMin();
+  float hMax = Consignas_getHumMax();
+  float co2Max = Consignas_getCO2Max();
+
+  bool need_cooling = (t >= tMax);
+  bool need_fresh_air = (aire.ok && (float)eco2 >= co2Max);
+  bool exterior_cooler = (tExt < t);
+  bool cooling_off_hyst = (t <= tMax - ACTUADOR_HYST_TEMP);
+  bool co2_off_hyst = (!aire.ok || (float)eco2 <= co2Max - ACTUADOR_HYST_CO2);
+
+  // 1) Ventilador: ON si T >= Tmax, OFF si T <= Tmax - HYST
+  if (t >= tMax) {
+    if (!ventiladorOn) { enviarRelay(RELAY_VENTILADOR_IP, RELAY_PORT, true); ventiladorOn = true; }
+  } else if (cooling_off_hyst) {
+    if (ventiladorOn) { enviarRelay(RELAY_VENTILADOR_IP, RELAY_PORT, false); ventiladorOn = false; }
+  }
+
+  // 2) Humidificador: ON si H <= Hmin, OFF si H >= Hmin + HYST
+  if (h <= hMin) {
+    if (!humidificadorOn) { enviarRelay(RELAY_HUMIDIFICADOR_IP, RELAY_PORT, true); humidificadorOn = true; }
+  } else if (h >= hMin + ACTUADOR_HYST_HUM) {
+    if (humidificadorOn) { enviarRelay(RELAY_HUMIDIFICADOR_IP, RELAY_PORT, false); humidificadorOn = false; }
+  }
+
+  // 3) Intractor: meter aire exterior si (T alta O CO2 alto) Y exterior más frío que interior
+  bool want_intractor = (need_cooling || need_fresh_air) && exterior_cooler;
+  bool intractor_off_cond = cooling_off_hyst && co2_off_hyst || !exterior_cooler;
+  if (want_intractor) {
+    if (!intractorOn) { enviarRelay(RELAY_INTRACTOR_IP, RELAY_PORT, true); intractorOn = true; }
+  } else if (intractor_off_cond) {
+    if (intractorOn) { enviarRelay(RELAY_INTRACTOR_IP, RELAY_PORT, false); intractorOn = false; }
+  }
+
+  // 4) Extractor: expulsar aire caliente cuando T alta o CO2 alto (renovar aire)
+  bool want_extractor = need_cooling || need_fresh_air;
+  if (want_extractor) {
+    if (!extractorOn) { enviarRelay(RELAY_EXTRACTOR_IP, RELAY_PORT, true); extractorOn = true; }
+  } else if (cooling_off_hyst && co2_off_hyst) {
+    if (extractorOn) { enviarRelay(RELAY_EXTRACTOR_IP, RELAY_PORT, false); extractorOn = false; }
+  }
+}
+
+// =============================================================================
+// 7) RED (WiFi + servidor web para móvil) + autenticación por sesión
+// =============================================================================
+
+static WebServer server(WEB_SERVER_PORT);
+static DatosCultivoWeb datosWeb;
+static bool datosWebListos = false;
+
+struct WebSession {
+  char id[33];           // token en hex (32 chars + \0)
+  uint32_t expires_ms;   // millis() hasta cuándo es válida
+  bool usada;
+};
+static WebSession sesiones[WEB_MAX_SESSIONS];
+static int numSesiones = 0;
+
+// Convierte el password a hash SHA-256 en hex (64 chars). out debe tener al menos 65 bytes.
+static void hashPassword(const char* password, char* outHex64) {
+  unsigned char hash[32];
+  const mbedtls_md_info_t* md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  if (!md) { outHex64[0] = '\0'; return; }
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, md, 0);
+  mbedtls_md_starts(&ctx);
+  mbedtls_md_update(&ctx, (const unsigned char*)password, strlen(password));
+  mbedtls_md_finish(&ctx, hash);
+  mbedtls_md_free(&ctx);
+  for (int i = 0; i < 32; i++)
+    sprintf(outHex64 + i * 2, "%02x", (unsigned)hash[i]);
+  outHex64[64] = '\0';
+}
+
+// Extrae el valor de la cookie "session=XXX"
+static bool cookieSessionId(String* outId) {
+  if (!server.hasHeader("Cookie")) return false;
+  String c = server.header("Cookie");
+  int i = c.indexOf("session=");
+  if (i < 0) return false;
+  i += 8;
+  int j = c.indexOf(';', i);
+  if (j < 0) j = c.length();
+  *outId = c.substring(i, j);
+  outId->trim();
+  return outId->length() >= 16;
+}
+
+// Comprueba si la petición tiene una sesión válida. Si no, devuelve false (y ya envía 302 o 401).
+static bool requiereSesion(bool esApi) {
+  String sid;
+  if (!cookieSessionId(&sid)) {
+    if (esApi) server.send(401, F("application/json"), F("{\"error\":\"No autorizado\"}"));
+    else server.sendHeader("Location", "/login", true), server.send(302, F("text/plain"), F(""));
+    return false;
+  }
+  uint32_t now = (uint32_t)millis();
+  for (int i = 0; i < numSesiones; i++) {
+    if (!sesiones[i].usada) continue;
+    if (strcmp(sesiones[i].id, sid.c_str()) != 0) continue;
+    if (now >= sesiones[i].expires_ms) {
+      sesiones[i].usada = false;
+      if (esApi) server.send(401, F("application/json"), F("{\"error\":\"Sesión expirada\"}"));
+      else server.sendHeader("Location", "/login", true), server.send(302, F("text/plain"), F(""));
+      return false;
+    }
+    return true;
+  }
+  if (esApi) server.send(401, F("application/json"), F("{\"error\":\"No autorizado\"}"));
+  else server.sendHeader("Location", "/login", true), server.send(302, F("text/plain"), F(""));
+  return false;
+}
+
+// Elimina sesiones expiradas
+static void limpiarSesionesExpiradas() {
+  uint32_t now = (uint32_t)millis();
+  for (int i = 0; i < numSesiones; i++)
+    if (sesiones[i].usada && now >= sesiones[i].expires_ms)
+      sesiones[i].usada = false;
+}
+
+// Crea una nueva sesión y devuelve el token (para la cookie)
+static void crearSesion(char* tokenOut33) {
+  limpiarSesionesExpiradas();
+  uint8_t buf[16];
+  esp_fill_random(buf, 16);
+  for (int i = 0; i < 16; i++)
+    sprintf(tokenOut33 + i * 2, "%02x", (unsigned)buf[i]);
+  tokenOut33[32] = '\0';
+  uint32_t exp = (uint32_t)millis() + (SESSION_TIMEOUT_SEC * 1000ul);
+  int hueco = -1;
+  for (int i = 0; i < WEB_MAX_SESSIONS; i++) {
+    if (!sesiones[i].usada) { hueco = i; break; }
+  }
+  if (hueco < 0) {
+    hueco = 0;
+    for (int i = 1; i < WEB_MAX_SESSIONS; i++)
+      if (sesiones[i].expires_ms < sesiones[hueco].expires_ms) hueco = i;
+  }
+  strncpy(sesiones[hueco].id, tokenOut33, 32);
+  sesiones[hueco].id[32] = '\0';
+  sesiones[hueco].expires_ms = exp;
+  sesiones[hueco].usada = true;
+  if (hueco >= numSesiones) numSesiones = hueco + 1;
+  if (numSesiones > WEB_MAX_SESSIONS) numSesiones = WEB_MAX_SESSIONS;
+}
+
+static void enviarJSON() {
+  if (!requiereSesion(true)) return;
+  if (!datosWebListos) {
+    server.send(503, F("application/json"), F("{\"error\":\"Datos no disponibles\"}"));
+    return;
+  }
+  StaticJsonDocument<1024> doc;
+  JsonObject dhtInt = doc.createNestedObject("dht_interior");
+  dhtInt["ok"] = datosWeb.interior.ok;
+  if (datosWeb.interior.ok) {
+    dhtInt["temperatura"] = round(datosWeb.interior.temperatura * 10) / 10.0;
+    dhtInt["humedad"] = round(datosWeb.interior.humedad * 10) / 10.0;
+  }
+  JsonObject dhtExt = doc.createNestedObject("dht_exterior");
+  dhtExt["ok"] = datosWeb.exterior.ok;
+  if (datosWeb.exterior.ok) {
+    dhtExt["temperatura"] = round(datosWeb.exterior.temperatura * 10) / 10.0;
+    dhtExt["humedad"] = round(datosWeb.exterior.humedad * 10) / 10.0;
+  }
+  JsonArray suelo = doc.createNestedArray("suelo");
+  for (int i = 0; i < FC28_NUM; i++) {
+    JsonObject s = suelo.createNestedObject();
+    s["raw"] = datosWeb.suelo[i].valorRaw;
+    s["porcentaje"] = datosWeb.suelo[i].porcentaje;
+    s["ok"] = datosWeb.suelo[i].ok;
+  }
+  JsonObject aire = doc.createNestedObject("aire");
+  aire["ok"] = datosWeb.aire.ok;
+  if (datosWeb.aire.ok) {
+    aire["temp"] = round(datosWeb.aire.temp * 10) / 10.0;
+    aire["humedad"] = round(datosWeb.aire.humedad * 10) / 10.0;
+    aire["aqi"] = datosWeb.aire.aqi;
+    aire["eco2"] = datosWeb.aire.eco2;
+    aire["tvoc"] = datosWeb.aire.tvoc;
+  }
+  JsonObject avisos = doc.createNestedObject("avisos");
+  avisos["tempAlta"] = datosWeb.avisos.tempAlta;
+  avisos["tempBaja"] = datosWeb.avisos.tempBaja;
+  avisos["humAlta"] = datosWeb.avisos.humAlta;
+  avisos["humBaja"] = datosWeb.avisos.humBaja;
+  doc["fecha"] = datosWeb.fecha;
+
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static const char PAGE_LOGIN_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Login - LOTEK BAKARREAN</title>
+  <style>
+    *{box-sizing:border-box}
+    body{font-family:system-ui,sans-serif;margin:0;padding:20px;background:#0f1419;color:#e6edf3;min-height:100vh;display:flex;align-items:center;justify-content:center}
+    .box{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:24px;width:100%;max-width:320px}
+    h1{font-size:1.2rem;margin:0 0 16px;color:#7ee787;text-align:center}
+    label{display:block;margin-bottom:4px;color:#8b949e;font-size:0.9rem}
+    input{width:100%;padding:10px 12px;margin-bottom:12px;border:1px solid #30363d;border-radius:6px;background:#0d1117;color:#e6edf3;font-size:1rem}
+    button{width:100%;padding:12px;background:#238636;color:#fff;border:none;border-radius:6px;font-size:1rem;font-weight:600;cursor:pointer}
+    button:active{background:#2ea043}
+    .err{background:#da3633;color:#fff;padding:8px 12px;border-radius:6px;margin-bottom:12px;font-size:0.9rem;display:none}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h1>LOTEK BAKARREAN</h1>
+    <div class="err" id="err">Usuario o contraseña incorrectos.</div>
+    <form method="post" action="/login">
+      <label for="user">Usuario</label>
+      <input type="text" id="user" name="user" required autocomplete="username">
+      <label for="pass">Contraseña</label>
+      <input type="password" id="pass" name="pass" required autocomplete="current-password">
+      <button type="submit">Entrar</button>
+    </form>
+  </div>
+  <script>
+    if (/[?&]err=1/.test(location.search)) document.getElementById('err').style.display='block';
+  </script>
+</body>
+</html>
+)rawliteral";
+
+static const char PAGE_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LOTEK BAKARREAN</title>
+  <style>
+    *{box-sizing:border-box}
+    body{font-family:system-ui,sans-serif;margin:0;padding:12px;background:#0f1419;color:#e6edf3;min-height:100vh}
+    h1{font-size:1.3rem;margin:0 0 12px;color:#7ee787}
+    .card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:10px}
+    .card h2{font-size:0.95rem;margin:0 0 8px;color:#8b949e}
+    .row{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0}
+    .badge{display:inline-block;padding:4px 10px;border-radius:6px;font-size:0.9rem;font-weight:600}
+    .ok{background:#238636;color:#fff}
+    .warn{background:#9e6a03;color:#fff}
+    .err{background:#da3633;color:#fff}
+    .muted{color:#8b949e;font-size:0.85rem}
+    #fecha{margin-bottom:12px;color:#8b949e;font-size:0.9rem}
+    .aviso{background:#9e6a03;color:#fff;padding:6px 10px;border-radius:6px;margin:4px 0;font-size:0.9rem}
+  </style>
+</head>
+<body>
+  <h1>LOTEK BAKARREAN</h1>
+  <div id="fecha">--</div>
+  <div id="avisos"></div>
+  <div class="card"><h2>DHT Interior</h2><div id="dht-int"></div></div>
+  <div class="card"><h2>DHT Exterior</h2><div id="dht-ext"></div></div>
+  <div class="card"><h2>Humedad suelo (FC-28)</h2><div id="suelo"></div></div>
+  <div class="card"><h2>Calidad aire (ENS160)</h2><div id="aire"></div></div>
+  <p style="margin-top:12px"><a href="/logout" style="color:#8b949e;font-size:0.9rem">Cerrar sesión</a></p>
+  <script>
+    function fmt(v){ return v!=null?Number(v).toFixed(1):'--'; }
+    function actualizar(){
+      fetch('/api/datos', { credentials: 'same-origin' }).then(r=>{ if(r.status===401){ location.href='/login'; return; } return r.json(); }).then(d=>{
+        if(!d) return;
+        document.getElementById('fecha').textContent = d.fecha || '--';
+        var av='';
+        if(d.avisos&&(d.avisos.tempAlta||d.avisos.tempBaja||d.avisos.humAlta||d.avisos.humBaja)){
+          if(d.avisos.tempAlta)av+='<div class="aviso">Temperatura alta</div>';
+          if(d.avisos.tempBaja)av+='<div class="aviso">Temperatura baja</div>';
+          if(d.avisos.humAlta)av+='<div class="aviso">Humedad alta</div>';
+          if(d.avisos.humBaja)av+='<div class="aviso">Humedad baja</div>';
+        }
+        document.getElementById('avisos').innerHTML=av||'<span class="muted">Sin avisos</span>';
+        if(d.dht_interior&&d.dht_interior.ok)
+          document.getElementById('dht-int').innerHTML='<div class="row"><span class="badge ok">'+fmt(d.dht_interior.temperatura)+' °C</span><span class="badge ok">'+fmt(d.dht_interior.humedad)+' %</span></div>';
+        else document.getElementById('dht-int').innerHTML='<span class="muted">Sin datos</span>';
+        if(d.dht_exterior&&d.dht_exterior.ok)
+          document.getElementById('dht-ext').innerHTML='<div class="row"><span class="badge ok">'+fmt(d.dht_exterior.temperatura)+' °C</span><span class="badge ok">'+fmt(d.dht_exterior.humedad)+' %</span></div>';
+        else document.getElementById('dht-ext').innerHTML='<span class="muted">Sin datos</span>';
+        if(d.suelo){
+          var s='<div class="row">';
+          for(var i=0;i<d.suelo.length;i++)
+            s+='<span class="badge ok">S'+(i+1)+': '+d.suelo[i].porcentaje+'%</span>';
+          s+='</div>';
+          document.getElementById('suelo').innerHTML=s;
+        }
+        if(d.aire&&d.aire.ok)
+          document.getElementById('aire').innerHTML='<div class="row"><span class="badge ok">'+fmt(d.aire.temp)+' °C</span><span class="badge ok">'+fmt(d.aire.humedad)+' %</span><span class="badge ok">AQI '+d.aire.aqi+'</span><span class="badge ok">eCO2 '+d.aire.eco2+' ppm</span><span class="badge ok">TVOC '+d.aire.tvoc+' ppb</span></div>';
+        else document.getElementById('aire').innerHTML='<span class="muted">Sin datos</span>';
+      }).catch(()=>{ document.getElementById('fecha').textContent='Error conexión'; });
+    }
+    actualizar();
+    setInterval(actualizar,5000);
+  </script>
+</body>
+</html>
+)rawliteral";
+
+static void handleRoot() {
+  if (!requiereSesion(false)) return;
+  server.send_P(200, "text/html", PAGE_HTML);
+}
+
+static void handleLoginGet() {
+  server.send_P(200, "text/html", PAGE_LOGIN_HTML);
+}
+
+static void handleLoginPost() {
+  String user = server.arg("user");
+  String pass = server.arg("pass");
+  if (user != WEB_USERNAME) {
+    server.sendHeader("Location", "/login?err=1", true);
+    server.send(302, F("text/plain"), F(""));
+    return;
+  }
+  char hashHex[65];
+  hashPassword(pass.c_str(), hashHex);
+  if (strcmp(hashHex, WEB_PASSWORD_HASH) != 0) {
+    server.sendHeader("Location", "/login?err=1", true);
+    server.send(302, F("text/plain"), F(""));
+    return;
+  }
+  char token[33];
+  crearSesion(token);
+  server.sendHeader("Location", "/", true);
+  server.sendHeader("Set-Cookie", "session=" + String(token) + "; HttpOnly; Max-Age=" + String(SESSION_TIMEOUT_SEC) + "; Path=/", true);
+  server.send(302, F("text/plain"), F(""));
+}
+
+static void handleLogout() {
+  String sid;
+  if (cookieSessionId(&sid)) {
+    for (int i = 0; i < numSesiones; i++)
+      if (sesiones[i].usada && strcmp(sesiones[i].id, sid.c_str()) == 0)
+        sesiones[i].usada = false;
+  }
+  server.sendHeader("Location", "/login", true);
+  server.sendHeader("Set-Cookie", "session=; HttpOnly; Max-Age=0; Path=/", true);
+  server.send(302, F("text/plain"), F(""));
+}
+
+void Red_init() {
+  memset(sesiones, 0, sizeof(sesiones));
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print(F("WiFi conectando"));
+  int n = 0;
+  while (WiFi.status() != WL_CONNECTED && n < 30) {
+    delay(500);
+    Serial.print('.');
+    n++;
+  }
+  Serial.println();
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println(F("WiFi fallo. Revisa SSID y contraseña en Modulos.h"));
+    return;
+  }
+  Serial.print(F("WiFi OK. IP: "));
+  Serial.println(WiFi.localIP());
+  if (MDNS.begin(MDNS_HOSTNAME)) {
+    Serial.print(F("mDNS: http://"));
+    Serial.print(MDNS_HOSTNAME);
+    Serial.println(F(".local"));
+  }
+  server.on("/", handleRoot);
+  server.on("/login", HTTP_GET, handleLoginGet);
+  server.on("/login", HTTP_POST, handleLoginPost);
+  server.on("/logout", handleLogout);
+  server.on("/api/datos", enviarJSON);
+  server.begin();
+  Serial.println(F("Servidor web en puerto 80. Login: /login (usuario y hash en Modulos.h)."));
+}
+
+bool Red_estaConectada() {
+  return WiFi.status() == WL_CONNECTED;
+}
+
+void Red_actualizarDatos(const DatosCultivoWeb* datos) {
+  if (!datos) return;
+  memcpy(&datosWeb, datos, sizeof(DatosCultivoWeb));
+  datosWebListos = true;
+}
+
+void Red_servir() {
+  if (Red_estaConectada())
+    server.handleClient();
+}
