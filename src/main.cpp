@@ -77,7 +77,13 @@ void loop() {
         Pantalla_setActuadorSeleccionado(Pantalla_getActuadorSeleccionado() + 1);
     }
   } else if (vista == PANTALLA_VISTA_RTC) {
-    if (btn) Pantalla_setVista(PANTALLA_VISTA_MENU);
+    if (rot != 0) Pantalla_incRtcValor(rot);
+    if (btn) {
+      if (Pantalla_getRtcSeleccionado() >= PANTALLA_RTC_ITEMS - 1)
+        Pantalla_setVista(PANTALLA_VISTA_MENU);
+      else
+        Pantalla_setRtcSeleccionado(Pantalla_getRtcSeleccionado() + 1);
+    }
   }
 
   // UI fluida: refresco frecuente de la pantalla/ruleta.

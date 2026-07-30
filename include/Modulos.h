@@ -160,6 +160,12 @@ int Pantalla_getActuadorSeleccionado();
 void Pantalla_setActuadorSeleccionado(int indice);
 void Pantalla_incActuadorValor(int delta);
 
+// Vista RTC: 0=Año, 1=Mes, 2=Día, 3=Hora, 4=Min
+#define PANTALLA_RTC_ITEMS  5
+int Pantalla_getRtcSeleccionado();
+void Pantalla_setRtcSeleccionado(int indice);
+void Pantalla_incRtcValor(int delta);
+
 // =============================================================================
 // 6) ACTUADORES (relés inalámbricos — módulos ESP8266 ESP-01S por WiFi)
 // =============================================================================

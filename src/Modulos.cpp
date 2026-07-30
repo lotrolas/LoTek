@@ -396,6 +396,13 @@ static int pantallaScrollAvisos = 0;
 static int pantallaConsignaSeleccionada = 0;
 static int pantallaMenuSeleccionada = 0;
 static int pantallaActuadorSeleccionado = 0;
+static int pantallaRtcSeleccionado = 0;
+static uint16_t rtcEditAnio = 2026;
+static uint8_t rtcEditMes = 1;
+static uint8_t rtcEditDia = 1;
+static uint8_t rtcEditHora = 0;
+static uint8_t rtcEditMin = 0;
+static bool rtcEditDirty = false;
 // Ajuste fino de geometría para evitar recortes en algunos módulos ST7565.
 static const int LCD_X_OFFSET = 0;
 static const int LCD_Y_MAX_TEXT = 60;
@@ -420,14 +427,62 @@ void Pantalla_init() {
   memset(avisosBuffer, 0, sizeof(avisosBuffer));
 }
 
+static uint8_t rtcDiasEnMes(uint16_t anio, uint8_t mes) {
+  static const uint8_t dias[] = { 0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+  if (mes < 1 || mes > 12) return 31;
+  if (mes == 2) {
+    bool bisiesto = ((anio % 4 == 0) && (anio % 100 != 0)) || (anio % 400 == 0);
+    return bisiesto ? 29 : 28;
+  }
+  return dias[mes];
+}
+
+static void rtcClampDia() {
+  uint8_t maxd = rtcDiasEnMes(rtcEditAnio, rtcEditMes);
+  if (rtcEditDia < 1) rtcEditDia = 1;
+  if (rtcEditDia > maxd) rtcEditDia = maxd;
+}
+
+static void rtcCargarEdicionDesdeChip() {
+  if (RTC_estaOK()) {
+    RTC_obtener(&rtcEditAnio, &rtcEditMes, &rtcEditDia, &rtcEditHora, &rtcEditMin, nullptr);
+  } else {
+    rtcEditAnio = 2026;
+    rtcEditMes = 1;
+    rtcEditDia = 1;
+    rtcEditHora = 0;
+    rtcEditMin = 0;
+  }
+  rtcClampDia();
+  rtcEditDirty = false;
+}
+
+static void rtcAplicarEdicionSiDirty() {
+  if (!rtcEditDirty) return;
+  if (!RTC_estaOK()) {
+    Serial.println(F("RTC: no se puede aplicar (chip no disponible)"));
+    rtcEditDirty = false;
+    return;
+  }
+  rtcClampDia();
+  RTC_ajustar(rtcEditAnio, rtcEditMes, rtcEditDia, rtcEditHora, rtcEditMin, 0);
+  rtcEditDirty = false;
+  Serial.print(F("RTC ajustado: "));
+  char buf[RTC_ISO_BUF_LEN];
+  RTC_formatearISO(buf, sizeof(buf));
+  Serial.println(buf);
+}
+
 void Pantalla_setVista(int vista) {
   if (vista < 0 || vista >= PANTALLA_NUM_VISTAS)
     return;
-  // Al salir de Consignas/Actuadores, persistir cambios en NVS.
+  // Al salir de Consignas/Actuadores/RTC, persistir cambios.
   if (pantallaVista == PANTALLA_VISTA_CONSIGNAS && vista != PANTALLA_VISTA_CONSIGNAS)
     Consignas_guardar();
   if (pantallaVista == PANTALLA_VISTA_ACTUADORES && vista != PANTALLA_VISTA_ACTUADORES)
     Actuadores_guardar();
+  if (pantallaVista == PANTALLA_VISTA_RTC && vista != PANTALLA_VISTA_RTC)
+    rtcAplicarEdicionSiDirty();
   pantallaVista = vista;
   if (vista == PANTALLA_VISTA_AVISOS)
     pantallaScrollAvisos = 0;
@@ -435,6 +490,10 @@ void Pantalla_setVista(int vista) {
     pantallaConsignaSeleccionada = 0;
   if (vista == PANTALLA_VISTA_ACTUADORES)
     pantallaActuadorSeleccionado = 0;
+  if (vista == PANTALLA_VISTA_RTC) {
+    pantallaRtcSeleccionado = 0;
+    rtcCargarEdicionDesdeChip();
+  }
   if (vista == PANTALLA_VISTA_MENU)
     pantallaMenuSeleccionada = 0;
 }
@@ -518,6 +577,57 @@ void Pantalla_incActuadorValor(int delta) {
     Actuadores_setHystHum(Actuadores_getHystHum() + 1.0f * delta);
   else if (sel == 6)
     Actuadores_setHystCO2(Actuadores_getHystCO2() + 50.0f * delta);
+}
+
+int Pantalla_getRtcSeleccionado() { return pantallaRtcSeleccionado; }
+void Pantalla_setRtcSeleccionado(int indice) {
+  if (indice >= 0 && indice < PANTALLA_RTC_ITEMS)
+    pantallaRtcSeleccionado = indice;
+}
+
+void Pantalla_incRtcValor(int delta) {
+  if (delta == 0) return;
+  int step = (delta > 0) ? 1 : -1;
+  switch (pantallaRtcSeleccionado) {
+    case 0: {
+      int y = (int)rtcEditAnio + step;
+      if (y < 2000) y = 2099;
+      if (y > 2099) y = 2000;
+      if ((uint16_t)y != rtcEditAnio) { rtcEditAnio = (uint16_t)y; rtcEditDirty = true; }
+      rtcClampDia();
+      break;
+    }
+    case 1: {
+      int m = (int)rtcEditMes + step;
+      if (m < 1) m = 12;
+      if (m > 12) m = 1;
+      if ((uint8_t)m != rtcEditMes) { rtcEditMes = (uint8_t)m; rtcEditDirty = true; }
+      rtcClampDia();
+      break;
+    }
+    case 2: {
+      int maxd = rtcDiasEnMes(rtcEditAnio, rtcEditMes);
+      int d = (int)rtcEditDia + step;
+      if (d < 1) d = maxd;
+      if (d > maxd) d = 1;
+      if ((uint8_t)d != rtcEditDia) { rtcEditDia = (uint8_t)d; rtcEditDirty = true; }
+      break;
+    }
+    case 3: {
+      int h = (int)rtcEditHora + step;
+      if (h < 0) h = 23;
+      if (h > 23) h = 0;
+      if ((uint8_t)h != rtcEditHora) { rtcEditHora = (uint8_t)h; rtcEditDirty = true; }
+      break;
+    }
+    case 4: {
+      int mi = (int)rtcEditMin + step;
+      if (mi < 0) mi = 59;
+      if (mi > 59) mi = 0;
+      if ((uint8_t)mi != rtcEditMin) { rtcEditMin = (uint8_t)mi; rtcEditDirty = true; }
+      break;
+    }
+  }
 }
 
 static void dibujarVistaEstado(const LecturaDHT* interior, const LecturaDHT* exterior,
@@ -668,16 +778,30 @@ static void dibujarVistaRTC() {
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
   drawText(0, 10, "--- Fecha y hora ---");
-  char buf[RTC_ISO_BUF_LEN];
-  if (RTC_estaOK()) {
-    RTC_formatearISO(buf, sizeof(buf));
-    drawText(0, 28, buf);
-  } else {
+  if (!RTC_estaOK()) {
     drawText(0, 28, "RTC no disponible");
+    u8g2.setFont(u8g2_font_5x7_tf);
+    drawText(0, 60, "Largo: inicio");
+    u8g2.sendBuffer();
+    return;
   }
-  drawText(0, 44, "Proxima: ajuste manual");
+
+  char buf[22];
+  const char* labels[PANTALLA_RTC_ITEMS] = { "Anio", "Mes", "Dia", "Hora", "Min" };
+  for (int i = 0; i < PANTALLA_RTC_ITEMS; i++) {
+    int y = 22 + i * 8;
+    if (i == pantallaRtcSeleccionado) drawText(0, y, ">");
+    switch (i) {
+      case 0: snprintf(buf, sizeof(buf), "%s %04u", labels[i], (unsigned)rtcEditAnio); break;
+      case 1: snprintf(buf, sizeof(buf), "%s %02u", labels[i], (unsigned)rtcEditMes); break;
+      case 2: snprintf(buf, sizeof(buf), "%s %02u", labels[i], (unsigned)rtcEditDia); break;
+      case 3: snprintf(buf, sizeof(buf), "%s %02u", labels[i], (unsigned)rtcEditHora); break;
+      default: snprintf(buf, sizeof(buf), "%s %02u", labels[i], (unsigned)rtcEditMin); break;
+    }
+    drawText(8, y, buf);
+  }
   u8g2.setFont(u8g2_font_5x7_tf);
-  drawText(0, 60, "Largo: inicio");
+  drawText(0, 62, rtcEditDirty ? "Gira  Pulsar  *sin guardar*" : "Gira:valor Pulsar:sig");
   u8g2.sendBuffer();
 }
 
