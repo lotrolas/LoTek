@@ -85,7 +85,9 @@ struct AvisosEstado {
 
 void Avisos_evaluar(const LecturaDHT& interior, AvisosEstado* estado = nullptr);
 
-// Consignas: get/set para poder editarlas en la pantalla (vista 3)
+// Consignas: get/set editables; persistencia NVS (namespace "consignas")
+void Consignas_init();      // Carga desde NVS (o defaults si no hay datos)
+void Consignas_guardar();   // Guarda en NVS si hubo cambios
 float Consignas_getTempMin();
 float Consignas_getTempMax();
 float Consignas_getHumMin();
