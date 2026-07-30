@@ -12,9 +12,11 @@
 #include <RTClib.h>
 #include <U8g2lib.h>
 #include <WiFi.h>
+#include <HTTPClient.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "mbedtls/md.h"
 #include "esp_random.h"
 #include <string.h>
@@ -144,25 +146,118 @@ void RTC_ajustarCompilacion() {
 }
 
 // =============================================================================
-// 3) CONSIGNAS Y AVISOS (variables editables desde pantalla)
+// 3) CONSIGNAS Y AVISOS (variables editables desde pantalla + NVS)
 // =============================================================================
+
+#define CONSIGNAS_NVS_NS "consignas"
 
 static float consigna_temp_min = CONSIGNA_DEFAULT_TEMP_MIN;
 static float consigna_temp_max = CONSIGNA_DEFAULT_TEMP_MAX;
 static float consigna_hum_min = CONSIGNA_DEFAULT_HUM_MIN;
 static float consigna_hum_max = CONSIGNA_DEFAULT_HUM_MAX;
 static float consigna_co2_max = CONSIGNA_DEFAULT_CO2_MAX;
+static bool consignasDirty = false;
+
+static float clampf(float v, float lo, float hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+static void Consignas_logActuales(const __FlashStringHelper* prefijo) {
+  Serial.print(prefijo);
+  Serial.print(F(" Tmin="));
+  Serial.print(consigna_temp_min, 1);
+  Serial.print(F(" Tmax="));
+  Serial.print(consigna_temp_max, 1);
+  Serial.print(F(" Hmin="));
+  Serial.print(consigna_hum_min, 1);
+  Serial.print(F(" Hmax="));
+  Serial.print(consigna_hum_max, 1);
+  Serial.print(F(" CO2max="));
+  Serial.println(consigna_co2_max, 0);
+}
+
+void Consignas_init() {
+  Preferences prefs;
+  if (!prefs.begin(CONSIGNAS_NVS_NS, true)) {
+    Serial.println(F("Consignas: NVS no disponible, usando defaults"));
+    return;
+  }
+  consigna_temp_min = prefs.getFloat("tmin", CONSIGNA_DEFAULT_TEMP_MIN);
+  consigna_temp_max = prefs.getFloat("tmax", CONSIGNA_DEFAULT_TEMP_MAX);
+  consigna_hum_min = prefs.getFloat("hmin", CONSIGNA_DEFAULT_HUM_MIN);
+  consigna_hum_max = prefs.getFloat("hmax", CONSIGNA_DEFAULT_HUM_MAX);
+  consigna_co2_max = prefs.getFloat("co2max", CONSIGNA_DEFAULT_CO2_MAX);
+  prefs.end();
+
+  consigna_temp_min = clampf(consigna_temp_min, 5.0f, 35.0f);
+  consigna_temp_max = clampf(consigna_temp_max, 10.0f, 40.0f);
+  consigna_hum_min = clampf(consigna_hum_min, 0.0f, 99.0f);
+  consigna_hum_max = clampf(consigna_hum_max, 1.0f, 100.0f);
+  consigna_co2_max = clampf(consigna_co2_max, 400.0f, 5000.0f);
+  if (consigna_temp_min > consigna_temp_max)
+    consigna_temp_min = consigna_temp_max;
+  if (consigna_hum_min > consigna_hum_max)
+    consigna_hum_min = consigna_hum_max;
+
+  consignasDirty = false;
+  Consignas_logActuales(F("Consignas: cargadas desde NVS."));
+}
+
+void Consignas_guardar() {
+  if (!consignasDirty) return;
+  Preferences prefs;
+  if (!prefs.begin(CONSIGNAS_NVS_NS, false)) {
+    Serial.println(F("Consignas: error abriendo NVS para guardar"));
+    return;
+  }
+  prefs.putFloat("tmin", consigna_temp_min);
+  prefs.putFloat("tmax", consigna_temp_max);
+  prefs.putFloat("hmin", consigna_hum_min);
+  prefs.putFloat("hmax", consigna_hum_max);
+  prefs.putFloat("co2max", consigna_co2_max);
+  prefs.end();
+  consignasDirty = false;
+  Consignas_logActuales(F("Consignas: guardadas en NVS."));
+}
 
 float Consignas_getTempMin() { return consigna_temp_min; }
 float Consignas_getTempMax() { return consigna_temp_max; }
 float Consignas_getHumMin() { return consigna_hum_min; }
 float Consignas_getHumMax() { return consigna_hum_max; }
 float Consignas_getCO2Max() { return consigna_co2_max; }
-void Consignas_setTempMin(float v) { consigna_temp_min = v; }
-void Consignas_setTempMax(float v) { consigna_temp_max = v; }
-void Consignas_setHumMin(float v) { consigna_hum_min = v; }
-void Consignas_setHumMax(float v) { consigna_hum_max = v; }
-void Consignas_setCO2Max(float v) { consigna_co2_max = (v < 400.0f) ? 400.0f : ((v > 5000.0f) ? 5000.0f : v); }
+
+void Consignas_setTempMin(float v) {
+  float n = clampf(v, 5.0f, 35.0f);
+  if (n == consigna_temp_min) return;
+  consigna_temp_min = n;
+  consignasDirty = true;
+}
+void Consignas_setTempMax(float v) {
+  float n = clampf(v, 10.0f, 40.0f);
+  if (n == consigna_temp_max) return;
+  consigna_temp_max = n;
+  consignasDirty = true;
+}
+void Consignas_setHumMin(float v) {
+  float n = clampf(v, 0.0f, 99.0f);
+  if (n == consigna_hum_min) return;
+  consigna_hum_min = n;
+  consignasDirty = true;
+}
+void Consignas_setHumMax(float v) {
+  float n = clampf(v, 1.0f, 100.0f);
+  if (n == consigna_hum_max) return;
+  consigna_hum_max = n;
+  consignasDirty = true;
+}
+void Consignas_setCO2Max(float v) {
+  float n = clampf(v, 400.0f, 5000.0f);
+  if (n == consigna_co2_max) return;
+  consigna_co2_max = n;
+  consignasDirty = true;
+}
 
 void Avisos_evaluar(const LecturaDHT& interior, AvisosEstado* estado) {
   if (estado) {
@@ -300,6 +395,14 @@ static int pantallaVista = PANTALLA_VISTA_INICIO;
 static int pantallaScrollAvisos = 0;
 static int pantallaConsignaSeleccionada = 0;
 static int pantallaMenuSeleccionada = 0;
+static int pantallaActuadorSeleccionado = 0;
+static int pantallaRtcSeleccionado = 0;
+static uint16_t rtcEditAnio = 2026;
+static uint8_t rtcEditMes = 1;
+static uint8_t rtcEditDia = 1;
+static uint8_t rtcEditHora = 0;
+static uint8_t rtcEditMin = 0;
+static bool rtcEditDirty = false;
 // Ajuste fino de geometría para evitar recortes en algunos módulos ST7565.
 static const int LCD_X_OFFSET = 0;
 static const int LCD_Y_MAX_TEXT = 60;
@@ -324,13 +427,73 @@ void Pantalla_init() {
   memset(avisosBuffer, 0, sizeof(avisosBuffer));
 }
 
+static uint8_t rtcDiasEnMes(uint16_t anio, uint8_t mes) {
+  static const uint8_t dias[] = { 0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+  if (mes < 1 || mes > 12) return 31;
+  if (mes == 2) {
+    bool bisiesto = ((anio % 4 == 0) && (anio % 100 != 0)) || (anio % 400 == 0);
+    return bisiesto ? 29 : 28;
+  }
+  return dias[mes];
+}
+
+static void rtcClampDia() {
+  uint8_t maxd = rtcDiasEnMes(rtcEditAnio, rtcEditMes);
+  if (rtcEditDia < 1) rtcEditDia = 1;
+  if (rtcEditDia > maxd) rtcEditDia = maxd;
+}
+
+static void rtcCargarEdicionDesdeChip() {
+  if (RTC_estaOK()) {
+    RTC_obtener(&rtcEditAnio, &rtcEditMes, &rtcEditDia, &rtcEditHora, &rtcEditMin, nullptr);
+  } else {
+    rtcEditAnio = 2026;
+    rtcEditMes = 1;
+    rtcEditDia = 1;
+    rtcEditHora = 0;
+    rtcEditMin = 0;
+  }
+  rtcClampDia();
+  rtcEditDirty = false;
+}
+
+static void rtcAplicarEdicionSiDirty() {
+  if (!rtcEditDirty) return;
+  if (!RTC_estaOK()) {
+    Serial.println(F("RTC: no se puede aplicar (chip no disponible)"));
+    rtcEditDirty = false;
+    return;
+  }
+  rtcClampDia();
+  RTC_ajustar(rtcEditAnio, rtcEditMes, rtcEditDia, rtcEditHora, rtcEditMin, 0);
+  rtcEditDirty = false;
+  Serial.print(F("RTC ajustado: "));
+  char buf[RTC_ISO_BUF_LEN];
+  RTC_formatearISO(buf, sizeof(buf));
+  Serial.println(buf);
+}
+
 void Pantalla_setVista(int vista) {
-  if (vista >= 0 && vista < PANTALLA_NUM_VISTAS)
-    pantallaVista = vista;
+  if (vista < 0 || vista >= PANTALLA_NUM_VISTAS)
+    return;
+  // Al salir de Consignas/Actuadores/RTC, persistir cambios.
+  if (pantallaVista == PANTALLA_VISTA_CONSIGNAS && vista != PANTALLA_VISTA_CONSIGNAS)
+    Consignas_guardar();
+  if (pantallaVista == PANTALLA_VISTA_ACTUADORES && vista != PANTALLA_VISTA_ACTUADORES)
+    Actuadores_guardar();
+  if (pantallaVista == PANTALLA_VISTA_RTC && vista != PANTALLA_VISTA_RTC)
+    rtcAplicarEdicionSiDirty();
+  pantallaVista = vista;
   if (vista == PANTALLA_VISTA_AVISOS)
     pantallaScrollAvisos = 0;
   if (vista == PANTALLA_VISTA_CONSIGNAS)
     pantallaConsignaSeleccionada = 0;
+  if (vista == PANTALLA_VISTA_ACTUADORES)
+    pantallaActuadorSeleccionado = 0;
+  if (vista == PANTALLA_VISTA_RTC) {
+    pantallaRtcSeleccionado = 0;
+    rtcCargarEdicionDesdeChip();
+  }
   if (vista == PANTALLA_VISTA_MENU)
     pantallaMenuSeleccionada = 0;
 }
@@ -389,6 +552,81 @@ void Pantalla_incConsignaValor(int delta) {
       v = Consignas_getCO2Max() + 50.0f * delta;
       Consignas_setCO2Max(v);
       break;
+  }
+}
+
+int Pantalla_getActuadorSeleccionado() { return pantallaActuadorSeleccionado; }
+void Pantalla_setActuadorSeleccionado(int indice) {
+  if (indice >= 0 && indice < PANTALLA_ACTUADOR_ITEMS)
+    pantallaActuadorSeleccionado = indice;
+}
+
+void Pantalla_incActuadorValor(int delta) {
+  if (delta == 0) return;
+  int sel = pantallaActuadorSeleccionado;
+  if (sel >= 0 && sel < ACTUADOR_NUM) {
+    int m = (int)Actuadores_getModo((uint8_t)sel) + (delta > 0 ? 1 : -1);
+    if (m < 0) m = 2;
+    if (m > 2) m = 0;
+    Actuadores_setModo((uint8_t)sel, (uint8_t)m);
+    return;
+  }
+  if (sel == 4)
+    Actuadores_setHystTemp(Actuadores_getHystTemp() + 0.5f * delta);
+  else if (sel == 5)
+    Actuadores_setHystHum(Actuadores_getHystHum() + 1.0f * delta);
+  else if (sel == 6)
+    Actuadores_setHystCO2(Actuadores_getHystCO2() + 50.0f * delta);
+}
+
+int Pantalla_getRtcSeleccionado() { return pantallaRtcSeleccionado; }
+void Pantalla_setRtcSeleccionado(int indice) {
+  if (indice >= 0 && indice < PANTALLA_RTC_ITEMS)
+    pantallaRtcSeleccionado = indice;
+}
+
+void Pantalla_incRtcValor(int delta) {
+  if (delta == 0) return;
+  int step = (delta > 0) ? 1 : -1;
+  switch (pantallaRtcSeleccionado) {
+    case 0: {
+      int y = (int)rtcEditAnio + step;
+      if (y < 2000) y = 2099;
+      if (y > 2099) y = 2000;
+      if ((uint16_t)y != rtcEditAnio) { rtcEditAnio = (uint16_t)y; rtcEditDirty = true; }
+      rtcClampDia();
+      break;
+    }
+    case 1: {
+      int m = (int)rtcEditMes + step;
+      if (m < 1) m = 12;
+      if (m > 12) m = 1;
+      if ((uint8_t)m != rtcEditMes) { rtcEditMes = (uint8_t)m; rtcEditDirty = true; }
+      rtcClampDia();
+      break;
+    }
+    case 2: {
+      int maxd = rtcDiasEnMes(rtcEditAnio, rtcEditMes);
+      int d = (int)rtcEditDia + step;
+      if (d < 1) d = maxd;
+      if (d > maxd) d = 1;
+      if ((uint8_t)d != rtcEditDia) { rtcEditDia = (uint8_t)d; rtcEditDirty = true; }
+      break;
+    }
+    case 3: {
+      int h = (int)rtcEditHora + step;
+      if (h < 0) h = 23;
+      if (h > 23) h = 0;
+      if ((uint8_t)h != rtcEditHora) { rtcEditHora = (uint8_t)h; rtcEditDirty = true; }
+      break;
+    }
+    case 4: {
+      int mi = (int)rtcEditMin + step;
+      if (mi < 0) mi = 59;
+      if (mi > 59) mi = 0;
+      if ((uint8_t)mi != rtcEditMin) { rtcEditMin = (uint8_t)mi; rtcEditDirty = true; }
+      break;
+    }
   }
 }
 
@@ -500,11 +738,39 @@ static void dibujarVistaConsignas() {
 static void dibujarVistaActuadores() {
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
-  drawText(0, 10, "--- Ajustes actuadores ---");
-  drawText(0, 26, "Proxima version:");
-  drawText(0, 38, "histeresis/forzado");
+  drawText(0, 10, "--- Actuadores ---");
+
+  const int visible = 5;
+  int start = pantallaActuadorSeleccionado - 2;
+  if (start < 0) start = 0;
+  int maxStart = PANTALLA_ACTUADOR_ITEMS - visible;
+  if (maxStart < 0) maxStart = 0;
+  if (start > maxStart) start = maxStart;
+
+  char buf[28];
+  for (int row = 0; row < visible; row++) {
+    int i = start + row;
+    if (i >= PANTALLA_ACTUADOR_ITEMS) break;
+    int y = 22 + row * 10;
+    if (i == pantallaActuadorSeleccionado) drawText(0, y, ">");
+
+    if (i < ACTUADOR_NUM) {
+      uint8_t modo = Actuadores_getModo((uint8_t)i);
+      const char* modoStr = (modo == ACT_MODO_ON) ? "On " : (modo == ACT_MODO_OFF) ? "Off" : "Aut";
+      const char* st = Actuadores_estaOn((uint8_t)i) ? "ON" : "OFF";
+      const char* ok = Actuadores_ultimoOk((uint8_t)i) ? "OK" : "ERR";
+      snprintf(buf, sizeof(buf), "%s %s %s %s", Actuadores_nombreCorto((uint8_t)i), modoStr, st, ok);
+    } else if (i == 4) {
+      snprintf(buf, sizeof(buf), "HyT %.1fC", (double)Actuadores_getHystTemp());
+    } else if (i == 5) {
+      snprintf(buf, sizeof(buf), "HyH %.0f%%", (double)Actuadores_getHystHum());
+    } else {
+      snprintf(buf, sizeof(buf), "HyCO2 %.0f", (double)Actuadores_getHystCO2());
+    }
+    drawText(8, y, buf);
+  }
   u8g2.setFont(u8g2_font_5x7_tf);
-  drawText(0, 60, "Largo: inicio");
+  drawText(0, 62, "Gira:valor Pulsar:sig");
   u8g2.sendBuffer();
 }
 
@@ -512,16 +778,30 @@ static void dibujarVistaRTC() {
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
   drawText(0, 10, "--- Fecha y hora ---");
-  char buf[RTC_ISO_BUF_LEN];
-  if (RTC_estaOK()) {
-    RTC_formatearISO(buf, sizeof(buf));
-    drawText(0, 28, buf);
-  } else {
+  if (!RTC_estaOK()) {
     drawText(0, 28, "RTC no disponible");
+    u8g2.setFont(u8g2_font_5x7_tf);
+    drawText(0, 60, "Largo: inicio");
+    u8g2.sendBuffer();
+    return;
   }
-  drawText(0, 44, "Proxima: ajuste manual");
+
+  char buf[22];
+  const char* labels[PANTALLA_RTC_ITEMS] = { "Anio", "Mes", "Dia", "Hora", "Min" };
+  for (int i = 0; i < PANTALLA_RTC_ITEMS; i++) {
+    int y = 22 + i * 8;
+    if (i == pantallaRtcSeleccionado) drawText(0, y, ">");
+    switch (i) {
+      case 0: snprintf(buf, sizeof(buf), "%s %04u", labels[i], (unsigned)rtcEditAnio); break;
+      case 1: snprintf(buf, sizeof(buf), "%s %02u", labels[i], (unsigned)rtcEditMes); break;
+      case 2: snprintf(buf, sizeof(buf), "%s %02u", labels[i], (unsigned)rtcEditDia); break;
+      case 3: snprintf(buf, sizeof(buf), "%s %02u", labels[i], (unsigned)rtcEditHora); break;
+      default: snprintf(buf, sizeof(buf), "%s %02u", labels[i], (unsigned)rtcEditMin); break;
+    }
+    drawText(8, y, buf);
+  }
   u8g2.setFont(u8g2_font_5x7_tf);
-  drawText(0, 60, "Largo: inicio");
+  drawText(0, 62, rtcEditDirty ? "Gira  Pulsar  *sin guardar*" : "Gira:valor Pulsar:sig");
   u8g2.sendBuffer();
 }
 
@@ -556,76 +836,261 @@ void Pantalla_actualizar(const LecturaDHT* interior, const LecturaDHT* exterior,
 // 6) ACTUADORES (relés inalámbricos ESP8266 por WiFi)
 // =============================================================================
 
-static WiFiClient relayClient;
-static bool ventiladorOn = false;
-static bool humidificadorOn = false;
-static bool intractorOn = false;
-static bool extractorOn = false;
+#define ACTUADORES_NVS_NS "actuadores"
 
-static bool enviarRelay(const char* ip, int port, bool on) {
-  if (!relayClient.connect(ip, port, 2000)) return false;
-  relayClient.print(on ? F("GET /on HTTP/1.0\r\nHost: r\r\n\r\n") : F("GET /off HTTP/1.0\r\nHost: r\r\n\r\n"));
-  unsigned long t = millis();
-  while (relayClient.connected() && (millis() - t < 1500))
-    if (relayClient.available()) relayClient.read();
-  relayClient.stop();
-  return true;
+struct ActuadorRuntime {
+  bool on;              // último estado confirmado por HTTP OK
+  bool lastOk;          // último intento HTTP OK
+  int lastHttpCode;     // código HTTP (>0) o 0 si fallo de conexión
+};
+
+static ActuadorRuntime actuadoresRt[ACTUADOR_NUM];
+static uint8_t actuadorModo[ACTUADOR_NUM];
+static float actuadorHystTemp = ACTUADOR_HYST_TEMP;
+static float actuadorHystHum = ACTUADOR_HYST_HUM;
+static float actuadorHystCO2 = ACTUADOR_HYST_CO2;
+static bool actuadoresDirty = false;
+
+static const char* const ACTUADOR_IPS[ACTUADOR_NUM] = {
+  RELAY_VENTILADOR_IP,
+  RELAY_HUMIDIFICADOR_IP,
+  RELAY_INTRACTOR_IP,
+  RELAY_EXTRACTOR_IP
+};
+
+static const char* const ACTUADOR_NOMBRES[ACTUADOR_NUM] = {
+  "Vent", "Hum", "Int", "Ext"
+};
+
+bool Actuadores_estaOn(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadoresRt[id].on : false;
+}
+bool Actuadores_ultimoOk(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadoresRt[id].lastOk : false;
+}
+int Actuadores_ultimoCodigoHttp(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadoresRt[id].lastHttpCode : 0;
+}
+const char* Actuadores_nombreCorto(uint8_t id) {
+  return id < ACTUADOR_NUM ? ACTUADOR_NOMBRES[id] : "?";
+}
+uint8_t Actuadores_getModo(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadorModo[id] : ACT_MODO_AUTO;
+}
+float Actuadores_getHystTemp() { return actuadorHystTemp; }
+float Actuadores_getHystHum() { return actuadorHystHum; }
+float Actuadores_getHystCO2() { return actuadorHystCO2; }
+
+void Actuadores_setHystTemp(float v) {
+  float n = clampf(v, 0.5f, 10.0f);
+  if (n == actuadorHystTemp) return;
+  actuadorHystTemp = n;
+  actuadoresDirty = true;
+}
+void Actuadores_setHystHum(float v) {
+  float n = clampf(v, 1.0f, 30.0f);
+  if (n == actuadorHystHum) return;
+  actuadorHystHum = n;
+  actuadoresDirty = true;
+}
+void Actuadores_setHystCO2(float v) {
+  float n = clampf(v, 50.0f, 1000.0f);
+  if (n == actuadorHystCO2) return;
+  actuadorHystCO2 = n;
+  actuadoresDirty = true;
+}
+
+// Un intento HTTP GET a http://IP:PORT/path. Devuelve código HTTP o <=0 si falla.
+static int relayHttpGetOnce(const char* ip, const char* path) {
+  char url[96];
+  snprintf(url, sizeof(url), "http://%s:%d/%s", ip, RELAY_PORT, path);
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(RELAY_HTTP_TIMEOUT_MS);
+  if (!http.begin(client, url)) {
+    http.end();
+    return 0;
+  }
+  int code = http.GET();
+  http.end();
+  return code;
+}
+
+// Envía ON/OFF con reintento. Solo actualiza estado local si HTTP responde 2xx/3xx.
+static bool enviarRelay(uint8_t id, bool on) {
+  if (id >= ACTUADOR_NUM) return false;
+  const char* ip = ACTUADOR_IPS[id];
+  const char* path = on ? RELAY_PATH_ON : RELAY_PATH_OFF;
+  int code = 0;
+
+  for (int attempt = 0; attempt <= RELAY_HTTP_RETRIES; attempt++) {
+    code = relayHttpGetOnce(ip, path);
+    if (code >= 200 && code < 400) {
+      actuadoresRt[id].on = on;
+      actuadoresRt[id].lastOk = true;
+      actuadoresRt[id].lastHttpCode = code;
+      if (attempt > 0) {
+        Serial.print(F("Relé "));
+        Serial.print(ACTUADOR_NOMBRES[id]);
+        Serial.print(F(" OK en reintento "));
+        Serial.println(attempt);
+      }
+      return true;
+    }
+    if (attempt < RELAY_HTTP_RETRIES)
+      delay(80);
+  }
+
+  actuadoresRt[id].lastOk = false;
+  actuadoresRt[id].lastHttpCode = code;
+  Serial.print(F("Relé "));
+  Serial.print(ACTUADOR_NOMBRES[id]);
+  Serial.print(F(" FALLO "));
+  Serial.print(on ? F("ON") : F("OFF"));
+  Serial.print(F(" http="));
+  Serial.print(code);
+  Serial.print(F(" "));
+  Serial.println(ip);
+  return false;
+}
+
+// Aplica el estado deseado; reintenta si el último comando falló aunque coincida el ON/OFF.
+static void aplicarRelay(uint8_t id, bool wantOn) {
+  if (id >= ACTUADOR_NUM) return;
+  if (actuadoresRt[id].on == wantOn && actuadoresRt[id].lastOk)
+    return;
+  enviarRelay(id, wantOn);
+}
+
+void Actuadores_setModo(uint8_t id, uint8_t modo) {
+  if (id >= ACTUADOR_NUM) return;
+  if (modo > ACT_MODO_OFF) modo = ACT_MODO_AUTO;
+  if (actuadorModo[id] == modo) return;
+  actuadorModo[id] = modo;
+  actuadoresDirty = true;
+  if (modo == ACT_MODO_ON)
+    aplicarRelay(id, true);
+  else if (modo == ACT_MODO_OFF)
+    aplicarRelay(id, false);
+}
+
+void Actuadores_guardar() {
+  if (!actuadoresDirty) return;
+  Preferences prefs;
+  if (!prefs.begin(ACTUADORES_NVS_NS, false)) {
+    Serial.println(F("Actuadores: error abriendo NVS para guardar"));
+    return;
+  }
+  prefs.putFloat("hyst_t", actuadorHystTemp);
+  prefs.putFloat("hyst_h", actuadorHystHum);
+  prefs.putFloat("hyst_c", actuadorHystCO2);
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    char key[8];
+    snprintf(key, sizeof(key), "modo%u", (unsigned)i);
+    prefs.putUChar(key, actuadorModo[i]);
+  }
+  prefs.end();
+  actuadoresDirty = false;
+  Serial.print(F("Actuadores: guardados NVS HyT="));
+  Serial.print(actuadorHystTemp, 1);
+  Serial.print(F(" HyH="));
+  Serial.print(actuadorHystHum, 0);
+  Serial.print(F(" HyCO2="));
+  Serial.println(actuadorHystCO2, 0);
 }
 
 void Actuadores_init() {
-  ventiladorOn = false;
-  humidificadorOn = false;
-  intractorOn = false;
-  extractorOn = false;
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    actuadoresRt[i].on = false;
+    actuadoresRt[i].lastOk = true;
+    actuadoresRt[i].lastHttpCode = 0;
+    actuadorModo[i] = ACT_MODO_AUTO;
+  }
+  actuadorHystTemp = ACTUADOR_HYST_TEMP;
+  actuadorHystHum = ACTUADOR_HYST_HUM;
+  actuadorHystCO2 = ACTUADOR_HYST_CO2;
+
+  Preferences prefs;
+  if (prefs.begin(ACTUADORES_NVS_NS, true)) {
+    actuadorHystTemp = prefs.getFloat("hyst_t", ACTUADOR_HYST_TEMP);
+    actuadorHystHum = prefs.getFloat("hyst_h", ACTUADOR_HYST_HUM);
+    actuadorHystCO2 = prefs.getFloat("hyst_c", ACTUADOR_HYST_CO2);
+    for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+      char key[8];
+      snprintf(key, sizeof(key), "modo%u", (unsigned)i);
+      uint8_t m = prefs.getUChar(key, ACT_MODO_AUTO);
+      if (m > ACT_MODO_OFF) m = ACT_MODO_AUTO;
+      actuadorModo[i] = m;
+    }
+    prefs.end();
+  }
+  actuadorHystTemp = clampf(actuadorHystTemp, 0.5f, 10.0f);
+  actuadorHystHum = clampf(actuadorHystHum, 1.0f, 30.0f);
+  actuadorHystCO2 = clampf(actuadorHystCO2, 50.0f, 1000.0f);
+  actuadoresDirty = false;
+  Serial.println(F("Actuadores: HTTP + modos/histéresis (NVS) listos"));
 }
 
 void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire) {
-  if (!Red_estaConectada() || !interior.ok) return;
+  if (!Red_estaConectada()) return;
+
+  // Forzados manuales siempre (no requieren lectura interior)
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    if (actuadorModo[i] == ACT_MODO_ON)
+      aplicarRelay(i, true);
+    else if (actuadorModo[i] == ACT_MODO_OFF)
+      aplicarRelay(i, false);
+  }
+
+  if (!interior.ok) return;
   float t = interior.temperatura;
   float h = interior.humedad;
   float tExt = exterior.ok ? exterior.temperatura : t;
   uint16_t eco2 = aire.ok ? aire.eco2 : 0;
   float tMax = Consignas_getTempMax();
-  float tMin = Consignas_getTempMin();
   float hMin = Consignas_getHumMin();
-  float hMax = Consignas_getHumMax();
   float co2Max = Consignas_getCO2Max();
 
   bool need_cooling = (t >= tMax);
   bool need_fresh_air = (aire.ok && (float)eco2 >= co2Max);
   bool exterior_cooler = (tExt < t);
-  bool cooling_off_hyst = (t <= tMax - ACTUADOR_HYST_TEMP);
-  bool co2_off_hyst = (!aire.ok || (float)eco2 <= co2Max - ACTUADOR_HYST_CO2);
+  bool cooling_off_hyst = (t <= tMax - actuadorHystTemp);
+  bool co2_off_hyst = (!aire.ok || (float)eco2 <= co2Max - actuadorHystCO2);
 
-  // 1) Ventilador: ON si T >= Tmax, OFF si T <= Tmax - HYST
-  if (t >= tMax) {
-    if (!ventiladorOn) { enviarRelay(RELAY_VENTILADOR_IP, RELAY_PORT, true); ventiladorOn = true; }
-  } else if (cooling_off_hyst) {
-    if (ventiladorOn) { enviarRelay(RELAY_VENTILADOR_IP, RELAY_PORT, false); ventiladorOn = false; }
+  // 1) Ventilador AUTO
+  if (actuadorModo[ACTUADOR_VENTILADOR] == ACT_MODO_AUTO) {
+    if (t >= tMax)
+      aplicarRelay(ACTUADOR_VENTILADOR, true);
+    else if (cooling_off_hyst)
+      aplicarRelay(ACTUADOR_VENTILADOR, false);
   }
 
-  // 2) Humidificador: ON si H <= Hmin, OFF si H >= Hmin + HYST
-  if (h <= hMin) {
-    if (!humidificadorOn) { enviarRelay(RELAY_HUMIDIFICADOR_IP, RELAY_PORT, true); humidificadorOn = true; }
-  } else if (h >= hMin + ACTUADOR_HYST_HUM) {
-    if (humidificadorOn) { enviarRelay(RELAY_HUMIDIFICADOR_IP, RELAY_PORT, false); humidificadorOn = false; }
+  // 2) Humidificador AUTO
+  if (actuadorModo[ACTUADOR_HUMIDIFICADOR] == ACT_MODO_AUTO) {
+    if (h <= hMin)
+      aplicarRelay(ACTUADOR_HUMIDIFICADOR, true);
+    else if (h >= hMin + actuadorHystHum)
+      aplicarRelay(ACTUADOR_HUMIDIFICADOR, false);
   }
 
-  // 3) Intractor: meter aire exterior si (T alta O CO2 alto) Y exterior más frío que interior
-  bool want_intractor = (need_cooling || need_fresh_air) && exterior_cooler;
-  bool intractor_off_cond = cooling_off_hyst && co2_off_hyst || !exterior_cooler;
-  if (want_intractor) {
-    if (!intractorOn) { enviarRelay(RELAY_INTRACTOR_IP, RELAY_PORT, true); intractorOn = true; }
-  } else if (intractor_off_cond) {
-    if (intractorOn) { enviarRelay(RELAY_INTRACTOR_IP, RELAY_PORT, false); intractorOn = false; }
+  // 3) Intractor AUTO
+  if (actuadorModo[ACTUADOR_INTRACTOR] == ACT_MODO_AUTO) {
+    bool want_intractor = (need_cooling || need_fresh_air) && exterior_cooler;
+    bool intractor_off_cond = (cooling_off_hyst && co2_off_hyst) || !exterior_cooler;
+    if (want_intractor)
+      aplicarRelay(ACTUADOR_INTRACTOR, true);
+    else if (intractor_off_cond)
+      aplicarRelay(ACTUADOR_INTRACTOR, false);
   }
 
-  // 4) Extractor: expulsar aire caliente cuando T alta o CO2 alto (renovar aire)
-  bool want_extractor = need_cooling || need_fresh_air;
-  if (want_extractor) {
-    if (!extractorOn) { enviarRelay(RELAY_EXTRACTOR_IP, RELAY_PORT, true); extractorOn = true; }
-  } else if (cooling_off_hyst && co2_off_hyst) {
-    if (extractorOn) { enviarRelay(RELAY_EXTRACTOR_IP, RELAY_PORT, false); extractorOn = false; }
+  // 4) Extractor AUTO
+  if (actuadorModo[ACTUADOR_EXTRACTOR] == ACT_MODO_AUTO) {
+    bool want_extractor = need_cooling || need_fresh_air;
+    if (want_extractor)
+      aplicarRelay(ACTUADOR_EXTRACTOR, true);
+    else if (cooling_off_hyst && co2_off_hyst)
+      aplicarRelay(ACTUADOR_EXTRACTOR, false);
   }
 }
 
@@ -851,7 +1316,8 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
   <div class="card"><h2>DHT Exterior</h2><div id="dht-ext"></div></div>
   <div class="card"><h2>Humedad suelo (FC-28)</h2><div id="suelo"></div></div>
   <div class="card"><h2>Calidad aire (ENS160)</h2><div id="aire"></div></div>
-  <p style="margin-top:12px"><a href="/logout" style="color:#8b949e;font-size:0.9rem">Cerrar sesión</a></p>
+  <p style="margin-top:12px"><a href="/wifi" style="color:#8b949e;font-size:0.9rem">WiFi</a>
+  · <a href="/logout" style="color:#8b949e;font-size:0.9rem">Cerrar sesión</a></p>
   <script>
     function fmt(v){ return v!=null?Number(v).toFixed(1):'--'; }
     function actualizar(){
@@ -891,11 +1357,6 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-static void handleRoot() {
-  if (!requiereSesion(false)) return;
-  server.send_P(200, "text/html", PAGE_HTML);
-}
-
 static void handleLoginGet() {
   server.send_P(200, "text/html", PAGE_LOGIN_HTML);
 }
@@ -934,40 +1395,238 @@ static void handleLogout() {
   server.send(302, F("text/plain"), F(""));
 }
 
-void Red_init() {
-  memset(sesiones, 0, sizeof(sesiones));
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print(F("WiFi conectando"));
+// ---- WiFi NVS + AP de emergencia ----
+
+#define WIFI_NVS_NS "wifi"
+
+static char wifiSsid[33];
+static char wifiPass[65];
+static bool wifiApMode = false;
+static bool wifiServerUp = false;
+static bool wifiRetrying = false;
+static uint32_t wifiLastRetryMs = 0;
+static uint32_t wifiRetryStartMs = 0;
+
+static void wifiLoadCredentials() {
+  wifiSsid[0] = '\0';
+  wifiPass[0] = '\0';
+  Preferences prefs;
+  if (prefs.begin(WIFI_NVS_NS, true)) {
+    String s = prefs.getString("ssid", "");
+    String p = prefs.getString("pass", "");
+    prefs.end();
+    if (s.length() > 0 && s.length() < (int)sizeof(wifiSsid)) {
+      s.toCharArray(wifiSsid, sizeof(wifiSsid));
+      p.toCharArray(wifiPass, sizeof(wifiPass));
+      return;
+    }
+  }
+  strncpy(wifiSsid, WIFI_SSID, sizeof(wifiSsid) - 1);
+  wifiSsid[sizeof(wifiSsid) - 1] = '\0';
+  strncpy(wifiPass, WIFI_PASSWORD, sizeof(wifiPass) - 1);
+  wifiPass[sizeof(wifiPass) - 1] = '\0';
+}
+
+static void wifiSaveCredentials(const char* ssid, const char* pass) {
+  Preferences prefs;
+  if (!prefs.begin(WIFI_NVS_NS, false)) return;
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass ? pass : "");
+  prefs.end();
+}
+
+static void wifiStartAP() {
+  wifiApMode = true;
+  WiFi.mode(WIFI_AP_STA);
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  char apSsid[20];
+  snprintf(apSsid, sizeof(apSsid), "%s%02X%02X", WIFI_AP_PREFIX, mac[4], mac[5]);
+  WiFi.softAP(apSsid, WIFI_AP_PASSWORD);
+  IPAddress ip = WiFi.softAPIP();
+  Serial.println(F("WiFi AP de emergencia:"));
+  Serial.print(F("  SSID: "));
+  Serial.println(apSsid);
+  Serial.print(F("  Pass: "));
+  Serial.println(WIFI_AP_PASSWORD);
+  Serial.print(F("  Abre http://"));
+  Serial.print(ip);
+  Serial.println(F("/wifi"));
+}
+
+static bool wifiTrySTA(int maxTries) {
+  if (wifiSsid[0] == '\0') return false;
+  WiFi.mode(wifiApMode ? WIFI_AP_STA : WIFI_STA);
+  WiFi.begin(wifiSsid, wifiPass);
+  Serial.print(F("WiFi conectando a "));
+  Serial.print(wifiSsid);
   int n = 0;
-  while (WiFi.status() != WL_CONNECTED && n < 30) {
+  while (WiFi.status() != WL_CONNECTED && n < maxTries) {
     delay(500);
     Serial.print('.');
     n++;
   }
   Serial.println();
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println(F("WiFi fallo. Revisa SSID y contraseña en Modulos.h"));
-    return;
-  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+static void wifiOnStaOk() {
   Serial.print(F("WiFi OK. IP: "));
   Serial.println(WiFi.localIP());
+  if (wifiApMode) {
+    WiFi.softAPdisconnect(true);
+    wifiApMode = false;
+    WiFi.mode(WIFI_STA);
+    Serial.println(F("AP de emergencia cerrado"));
+  }
   if (MDNS.begin(MDNS_HOSTNAME)) {
     Serial.print(F("mDNS: http://"));
     Serial.print(MDNS_HOSTNAME);
     Serial.println(F(".local"));
   }
+}
+
+static const char PAGE_WIFI_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WiFi - LOTEK BAKARREAN</title>
+  <style>
+    body{font-family:system-ui,sans-serif;max-width:420px;margin:24px auto;padding:0 16px;background:#0d1117;color:#e6edf3}
+    h1{font-size:1.25rem} label{display:block;margin:12px 0 4px;color:#8b949e;font-size:0.9rem}
+    input{width:100%;padding:10px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#e6edf3;box-sizing:border-box}
+    button{margin-top:16px;width:100%;padding:12px;border:0;border-radius:8px;background:#238636;color:#fff;font-weight:600}
+    .info{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin:12px 0;font-size:0.9rem;color:#8b949e}
+    a{color:#58a6ff}
+  </style>
+</head>
+<body>
+  <h1>Configurar WiFi</h1>
+  <div class="info" id="status">Cargando…</div>
+  <form method="post" action="/wifi">
+    <label>SSID</label>
+    <input name="ssid" id="ssid" maxlength="32" required autocomplete="off">
+    <label>Contraseña</label>
+    <input name="pass" id="pass" type="password" maxlength="64" autocomplete="off">
+    <button type="submit">Guardar y reiniciar</button>
+  </form>
+  <p style="margin-top:16px"><a href="/">Volver</a></p>
+  <script>
+    fetch('/api/wifi',{credentials:'same-origin'}).then(r=>r.json()).then(d=>{
+      document.getElementById('ssid').value=d.ssid||'';
+      var t='Modo: '+(d.ap?'AP emergencia':'STA');
+      if(d.sta) t+=' · IP '+d.ip;
+      if(d.ap) t+=' · AP '+d.ap_ip;
+      document.getElementById('status').textContent=t;
+    }).catch(()=>{document.getElementById('status').textContent='Sin datos de estado';});
+  </script>
+</body>
+</html>
+)rawliteral";
+
+static void handleWifiGet() {
+  if (!wifiApMode && !requiereSesion(false)) return;
+  server.send_P(200, "text/html", PAGE_WIFI_HTML);
+}
+
+static void handleWifiApi() {
+  if (!wifiApMode) {
+    // API: 401 JSON si no hay sesión
+    String sid;
+    bool ok = false;
+    if (cookieSessionId(&sid)) {
+      uint32_t now = (uint32_t)millis();
+      for (int i = 0; i < numSesiones; i++) {
+        if (sesiones[i].usada && strcmp(sesiones[i].id, sid.c_str()) == 0 && now < sesiones[i].expires_ms) {
+          ok = true;
+          break;
+        }
+      }
+    }
+    if (!ok) {
+      server.send(401, F("application/json"), F("{\"error\":\"No autorizado\"}"));
+      return;
+    }
+  }
+  StaticJsonDocument<256> doc;
+  doc["ssid"] = wifiSsid;
+  doc["ap"] = wifiApMode;
+  doc["sta"] = (WiFi.status() == WL_CONNECTED);
+  if (WiFi.status() == WL_CONNECTED)
+    doc["ip"] = WiFi.localIP().toString();
+  if (wifiApMode)
+    doc["ap_ip"] = WiFi.softAPIP().toString();
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleWifiPost() {
+  if (!wifiApMode && !requiereSesion(false)) return;
+  String ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  ssid.trim();
+  if (ssid.length() == 0 || ssid.length() > 32) {
+    server.send(400, F("text/plain"), F("SSID invalido"));
+    return;
+  }
+  if (pass.length() > 64) {
+    server.send(400, F("text/plain"), F("Password demasiado larga"));
+    return;
+  }
+  wifiSaveCredentials(ssid.c_str(), pass.c_str());
+  server.send(200, F("text/html"),
+              F("<!DOCTYPE html><html><body style=\"font-family:sans-serif;background:#0d1117;color:#e6edf3;padding:24px\">"
+                "<p>WiFi guardado. Reiniciando…</p></body></html>"));
+  delay(700);
+  ESP.restart();
+}
+
+static void handleRoot() {
+  if (wifiApMode) {
+    server.sendHeader("Location", "/wifi", true);
+    server.send(302, F("text/plain"), F(""));
+    return;
+  }
+  if (!requiereSesion(false)) return;
+  server.send_P(200, "text/html", PAGE_HTML);
+}
+
+void Red_init() {
+  memset(sesiones, 0, sizeof(sesiones));
+  wifiLoadCredentials();
+  Serial.print(F("WiFi credenciales: "));
+  Serial.println(wifiSsid[0] ? wifiSsid : "(vacío)");
+
+  if (wifiTrySTA(WIFI_CONNECT_TRIES)) {
+    wifiOnStaOk();
+  } else {
+    Serial.println(F("WiFi STA fallo → AP de emergencia"));
+    wifiStartAP();
+  }
+
   server.on("/", handleRoot);
   server.on("/login", HTTP_GET, handleLoginGet);
   server.on("/login", HTTP_POST, handleLoginPost);
   server.on("/logout", handleLogout);
   server.on("/api/datos", enviarJSON);
+  server.on("/wifi", HTTP_GET, handleWifiGet);
+  server.on("/wifi", HTTP_POST, handleWifiPost);
+  server.on("/api/wifi", HTTP_GET, handleWifiApi);
   server.begin();
-  Serial.println(F("Servidor web en puerto 80. Login: /login (usuario y hash en Modulos.h)."));
+  wifiServerUp = true;
+  wifiLastRetryMs = millis();
+  Serial.println(F("Servidor web puerto 80. /wifi para configurar red."));
 }
 
 bool Red_estaConectada() {
   return WiFi.status() == WL_CONNECTED;
+}
+
+bool Red_enAP() {
+  return wifiApMode;
 }
 
 void Red_actualizarDatos(const DatosCultivoWeb* datos) {
@@ -977,6 +1636,29 @@ void Red_actualizarDatos(const DatosCultivoWeb* datos) {
 }
 
 void Red_servir() {
-  if (Red_estaConectada())
-    server.handleClient();
+  if (!wifiServerUp) return;
+  server.handleClient();
+
+  if (!wifiApMode) return;
+
+  uint32_t now = millis();
+  if (!wifiRetrying && (now - wifiLastRetryMs >= WIFI_RETRY_MS) && wifiSsid[0] != '\0') {
+    wifiLastRetryMs = now;
+    wifiRetryStartMs = now;
+    wifiRetrying = true;
+    Serial.print(F("Reintento STA: "));
+    Serial.println(wifiSsid);
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.begin(wifiSsid, wifiPass);
+  }
+
+  if (wifiRetrying) {
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiRetrying = false;
+      wifiOnStaOk();
+    } else if (now - wifiRetryStartMs >= (uint32_t)WIFI_CONNECT_TRIES * 500UL) {
+      wifiRetrying = false;
+      Serial.println(F("Reintento STA agotado; se mantiene AP"));
+    }
+  }
 }

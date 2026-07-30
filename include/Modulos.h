@@ -85,7 +85,9 @@ struct AvisosEstado {
 
 void Avisos_evaluar(const LecturaDHT& interior, AvisosEstado* estado = nullptr);
 
-// Consignas: get/set para poder editarlas en la pantalla (vista 3)
+// Consignas: get/set editables; persistencia NVS (namespace "consignas")
+void Consignas_init();      // Carga desde NVS (o defaults si no hay datos)
+void Consignas_guardar();   // Guarda en NVS si hubo cambios
 float Consignas_getTempMin();
 float Consignas_getTempMax();
 float Consignas_getHumMin();
@@ -152,6 +154,18 @@ void Pantalla_incConsignaValor(int delta);
 int Pantalla_getMenuSeleccionada();
 void Pantalla_incMenuSeleccion(int delta);
 
+// Vista Actuadores: 0-3 modos Vent/Hum/Int/Ext, 4 HyT, 5 HyH, 6 HyCO2
+#define PANTALLA_ACTUADOR_ITEMS  7
+int Pantalla_getActuadorSeleccionado();
+void Pantalla_setActuadorSeleccionado(int indice);
+void Pantalla_incActuadorValor(int delta);
+
+// Vista RTC: 0=Año, 1=Mes, 2=Día, 3=Hora, 4=Min
+#define PANTALLA_RTC_ITEMS  5
+int Pantalla_getRtcSeleccionado();
+void Pantalla_setRtcSeleccionado(int indice);
+void Pantalla_incRtcValor(int delta);
+
 // =============================================================================
 // 6) ACTUADORES (relés inalámbricos — módulos ESP8266 ESP-01S por WiFi)
 // =============================================================================
@@ -162,20 +176,56 @@ void Pantalla_incMenuSeleccion(int delta);
 #define RELAY_INTRACTOR_IP      "192.168.1.103"   // 3) Intractor: meter aire exterior (si T ext < T int y T alta o CO2 alto)
 #define RELAY_EXTRACTOR_IP      "192.168.1.104"   // 4) Extractor: expulsar aire caliente (T alta o CO2 alto)
 #define RELAY_PORT              80
-#define ACTUADOR_HYST_TEMP      1.0f              // Histéresis temperatura (°C)
-#define ACTUADOR_HYST_HUM       5.0f              // Histéresis humedad (%)
-#define ACTUADOR_HYST_CO2       100.0f            // Histéresis eCO2 (ppm) para intractor/extractor
+#define RELAY_PATH_ON           "on"              // Compatible con firmware_rele_esp8266; Tasmota: "cm?cmnd=Power%20On"
+#define RELAY_PATH_OFF          "off"             // Tasmota: "cm?cmnd=Power%20Off"
+#define RELAY_HTTP_TIMEOUT_MS   2000
+#define RELAY_HTTP_RETRIES      1                 // reintentos adicionales tras el primer intento
+#define ACTUADOR_HYST_TEMP      1.0f              // Histéresis temperatura (°C) por defecto
+#define ACTUADOR_HYST_HUM       5.0f              // Histéresis humedad (%) por defecto
+#define ACTUADOR_HYST_CO2       100.0f            // Histéresis eCO2 (ppm) por defecto
 
-void Actuadores_init();
+enum ActuadorId : uint8_t {
+  ACTUADOR_VENTILADOR = 0,
+  ACTUADOR_HUMIDIFICADOR = 1,
+  ACTUADOR_INTRACTOR = 2,
+  ACTUADOR_EXTRACTOR = 3,
+  ACTUADOR_NUM = 4
+};
+
+// AUTO = lógica por consignas; ON/OFF = forzado manual
+enum ActuadorModo : uint8_t {
+  ACT_MODO_AUTO = 0,
+  ACT_MODO_ON = 1,
+  ACT_MODO_OFF = 2
+};
+
+void Actuadores_init();   // Carga histéresis/modos desde NVS
+void Actuadores_guardar();
 // Evalúa consignas + interior, exterior y aire (eCO2); envía ON/OFF a los cuatro relés por WiFi.
 void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire);
+bool Actuadores_estaOn(uint8_t id);
+bool Actuadores_ultimoOk(uint8_t id);
+int Actuadores_ultimoCodigoHttp(uint8_t id);
+const char* Actuadores_nombreCorto(uint8_t id);
+uint8_t Actuadores_getModo(uint8_t id);
+void Actuadores_setModo(uint8_t id, uint8_t modo);
+float Actuadores_getHystTemp();
+float Actuadores_getHystHum();
+float Actuadores_getHystCO2();
+void Actuadores_setHystTemp(float v);
+void Actuadores_setHystHum(float v);
+void Actuadores_setHystCO2(float v);
 
 // =============================================================================
 // 7) RED (WiFi + servidor web para móvil)
 // =============================================================================
 
-#define WIFI_SSID       "TU_WIFI"      // Cambiar por tu SSID
-#define WIFI_PASSWORD   "TU_PASSWORD"  // Cambiar por tu contraseña
+#define WIFI_SSID       "TU_WIFI"      // Default / fallback si NVS vacío
+#define WIFI_PASSWORD   "TU_PASSWORD"  // Default / fallback si NVS vacío
+#define WIFI_AP_PREFIX  "LOTEK-"       // AP de emergencia: LOTEK-XXXX
+#define WIFI_AP_PASSWORD "loteksetup"  // Mín. 8 caracteres (WPA2)
+#define WIFI_CONNECT_TRIES 30          // *500 ms ≈ 15 s
+#define WIFI_RETRY_MS   60000UL        // Reintento STA en modo AP
 #define WEB_SERVER_PORT 80
 #define MDNS_HOSTNAME   "lotek-bakarrean"
 
@@ -198,7 +248,8 @@ struct DatosCultivoWeb {
 };
 
 void Red_init();
-bool Red_estaConectada();
+bool Red_estaConectada();   // STA asociada a la red doméstica
+bool Red_enAP();            // Modo AP de configuración
 void Red_actualizarDatos(const DatosCultivoWeb* datos);
 void Red_servir();
 
