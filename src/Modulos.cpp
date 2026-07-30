@@ -12,6 +12,7 @@
 #include <RTClib.h>
 #include <U8g2lib.h>
 #include <WiFi.h>
+#include <HTTPClient.h>
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <ArduinoJson.h>
@@ -598,11 +599,17 @@ static void dibujarVistaConsignas() {
 static void dibujarVistaActuadores() {
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
-  drawText(0, 10, "--- Ajustes actuadores ---");
-  drawText(0, 26, "Proxima version:");
-  drawText(0, 38, "histeresis/forzado");
+  drawText(0, 10, "--- Actuadores ---");
+  char buf[28];
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    int y = 22 + i * 10;
+    const char* st = Actuadores_estaOn(i) ? "ON " : "OFF";
+    const char* ok = Actuadores_ultimoOk(i) ? "OK" : "ERR";
+    snprintf(buf, sizeof(buf), "%s %s %s", Actuadores_nombreCorto(i), st, ok);
+    drawText(0, y, buf);
+  }
   u8g2.setFont(u8g2_font_5x7_tf);
-  drawText(0, 60, "Largo: inicio");
+  drawText(0, 62, "Pulsar: menu  Largo: inicio");
   u8g2.sendBuffer();
 }
 
@@ -654,27 +661,109 @@ void Pantalla_actualizar(const LecturaDHT* interior, const LecturaDHT* exterior,
 // 6) ACTUADORES (relés inalámbricos ESP8266 por WiFi)
 // =============================================================================
 
-static WiFiClient relayClient;
-static bool ventiladorOn = false;
-static bool humidificadorOn = false;
-static bool intractorOn = false;
-static bool extractorOn = false;
+struct ActuadorRuntime {
+  bool on;              // último estado confirmado por HTTP OK
+  bool lastOk;          // último intento HTTP OK
+  int lastHttpCode;     // código HTTP (>0) o 0 si fallo de conexión
+};
 
-static bool enviarRelay(const char* ip, int port, bool on) {
-  if (!relayClient.connect(ip, port, 2000)) return false;
-  relayClient.print(on ? F("GET /on HTTP/1.0\r\nHost: r\r\n\r\n") : F("GET /off HTTP/1.0\r\nHost: r\r\n\r\n"));
-  unsigned long t = millis();
-  while (relayClient.connected() && (millis() - t < 1500))
-    if (relayClient.available()) relayClient.read();
-  relayClient.stop();
-  return true;
+static ActuadorRuntime actuadoresRt[ACTUADOR_NUM];
+
+static const char* const ACTUADOR_IPS[ACTUADOR_NUM] = {
+  RELAY_VENTILADOR_IP,
+  RELAY_HUMIDIFICADOR_IP,
+  RELAY_INTRACTOR_IP,
+  RELAY_EXTRACTOR_IP
+};
+
+static const char* const ACTUADOR_NOMBRES[ACTUADOR_NUM] = {
+  "Vent", "Hum", "Int", "Ext"
+};
+
+bool Actuadores_estaOn(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadoresRt[id].on : false;
+}
+bool Actuadores_ultimoOk(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadoresRt[id].lastOk : false;
+}
+int Actuadores_ultimoCodigoHttp(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadoresRt[id].lastHttpCode : 0;
+}
+const char* Actuadores_nombreCorto(uint8_t id) {
+  return id < ACTUADOR_NUM ? ACTUADOR_NOMBRES[id] : "?";
+}
+
+// Un intento HTTP GET a http://IP:PORT/path. Devuelve código HTTP o <=0 si falla.
+static int relayHttpGetOnce(const char* ip, const char* path) {
+  char url[96];
+  snprintf(url, sizeof(url), "http://%s:%d/%s", ip, RELAY_PORT, path);
+
+  WiFiClient client;
+  HTTPClient http;
+  http.setConnectTimeout(RELAY_HTTP_TIMEOUT_MS);
+  http.setTimeout(RELAY_HTTP_TIMEOUT_MS);
+  if (!http.begin(client, url)) {
+    http.end();
+    return 0;
+  }
+  int code = http.GET();
+  http.end();
+  return code;
+}
+
+// Envía ON/OFF con reintento. Solo actualiza estado local si HTTP responde 2xx/3xx.
+static bool enviarRelay(uint8_t id, bool on) {
+  if (id >= ACTUADOR_NUM) return false;
+  const char* ip = ACTUADOR_IPS[id];
+  const char* path = on ? RELAY_PATH_ON : RELAY_PATH_OFF;
+  int code = 0;
+
+  for (int attempt = 0; attempt <= RELAY_HTTP_RETRIES; attempt++) {
+    code = relayHttpGetOnce(ip, path);
+    if (code >= 200 && code < 400) {
+      actuadoresRt[id].on = on;
+      actuadoresRt[id].lastOk = true;
+      actuadoresRt[id].lastHttpCode = code;
+      if (attempt > 0) {
+        Serial.print(F("Relé "));
+        Serial.print(ACTUADOR_NOMBRES[id]);
+        Serial.print(F(" OK en reintento "));
+        Serial.println(attempt);
+      }
+      return true;
+    }
+    if (attempt < RELAY_HTTP_RETRIES)
+      delay(80);
+  }
+
+  actuadoresRt[id].lastOk = false;
+  actuadoresRt[id].lastHttpCode = code;
+  Serial.print(F("Relé "));
+  Serial.print(ACTUADOR_NOMBRES[id]);
+  Serial.print(F(" FALLO "));
+  Serial.print(on ? F("ON") : F("OFF"));
+  Serial.print(F(" http="));
+  Serial.print(code);
+  Serial.print(F(" "));
+  Serial.println(ip);
+  return false;
+}
+
+// Aplica el estado deseado; reintenta si el último comando falló aunque coincida el ON/OFF.
+static void aplicarRelay(uint8_t id, bool wantOn) {
+  if (id >= ACTUADOR_NUM) return;
+  if (actuadoresRt[id].on == wantOn && actuadoresRt[id].lastOk)
+    return;
+  enviarRelay(id, wantOn);
 }
 
 void Actuadores_init() {
-  ventiladorOn = false;
-  humidificadorOn = false;
-  intractorOn = false;
-  extractorOn = false;
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    actuadoresRt[i].on = false;
+    actuadoresRt[i].lastOk = true;   // sin error hasta el primer intento
+    actuadoresRt[i].lastHttpCode = 0;
+  }
+  Serial.println(F("Actuadores: HTTPClient + reintento listos"));
 }
 
 void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire) {
@@ -684,9 +773,7 @@ void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterio
   float tExt = exterior.ok ? exterior.temperatura : t;
   uint16_t eco2 = aire.ok ? aire.eco2 : 0;
   float tMax = Consignas_getTempMax();
-  float tMin = Consignas_getTempMin();
   float hMin = Consignas_getHumMin();
-  float hMax = Consignas_getHumMax();
   float co2Max = Consignas_getCO2Max();
 
   bool need_cooling = (t >= tMax);
@@ -696,35 +783,31 @@ void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterio
   bool co2_off_hyst = (!aire.ok || (float)eco2 <= co2Max - ACTUADOR_HYST_CO2);
 
   // 1) Ventilador: ON si T >= Tmax, OFF si T <= Tmax - HYST
-  if (t >= tMax) {
-    if (!ventiladorOn) { enviarRelay(RELAY_VENTILADOR_IP, RELAY_PORT, true); ventiladorOn = true; }
-  } else if (cooling_off_hyst) {
-    if (ventiladorOn) { enviarRelay(RELAY_VENTILADOR_IP, RELAY_PORT, false); ventiladorOn = false; }
-  }
+  if (t >= tMax)
+    aplicarRelay(ACTUADOR_VENTILADOR, true);
+  else if (cooling_off_hyst)
+    aplicarRelay(ACTUADOR_VENTILADOR, false);
 
   // 2) Humidificador: ON si H <= Hmin, OFF si H >= Hmin + HYST
-  if (h <= hMin) {
-    if (!humidificadorOn) { enviarRelay(RELAY_HUMIDIFICADOR_IP, RELAY_PORT, true); humidificadorOn = true; }
-  } else if (h >= hMin + ACTUADOR_HYST_HUM) {
-    if (humidificadorOn) { enviarRelay(RELAY_HUMIDIFICADOR_IP, RELAY_PORT, false); humidificadorOn = false; }
-  }
+  if (h <= hMin)
+    aplicarRelay(ACTUADOR_HUMIDIFICADOR, true);
+  else if (h >= hMin + ACTUADOR_HYST_HUM)
+    aplicarRelay(ACTUADOR_HUMIDIFICADOR, false);
 
-  // 3) Intractor: meter aire exterior si (T alta O CO2 alto) Y exterior más frío que interior
+  // 3) Intractor: (T alta O CO2 alto) Y exterior más frío
   bool want_intractor = (need_cooling || need_fresh_air) && exterior_cooler;
-  bool intractor_off_cond = cooling_off_hyst && co2_off_hyst || !exterior_cooler;
-  if (want_intractor) {
-    if (!intractorOn) { enviarRelay(RELAY_INTRACTOR_IP, RELAY_PORT, true); intractorOn = true; }
-  } else if (intractor_off_cond) {
-    if (intractorOn) { enviarRelay(RELAY_INTRACTOR_IP, RELAY_PORT, false); intractorOn = false; }
-  }
+  bool intractor_off_cond = (cooling_off_hyst && co2_off_hyst) || !exterior_cooler;
+  if (want_intractor)
+    aplicarRelay(ACTUADOR_INTRACTOR, true);
+  else if (intractor_off_cond)
+    aplicarRelay(ACTUADOR_INTRACTOR, false);
 
-  // 4) Extractor: expulsar aire caliente cuando T alta o CO2 alto (renovar aire)
+  // 4) Extractor: T alta o CO2 alto
   bool want_extractor = need_cooling || need_fresh_air;
-  if (want_extractor) {
-    if (!extractorOn) { enviarRelay(RELAY_EXTRACTOR_IP, RELAY_PORT, true); extractorOn = true; }
-  } else if (cooling_off_hyst && co2_off_hyst) {
-    if (extractorOn) { enviarRelay(RELAY_EXTRACTOR_IP, RELAY_PORT, false); extractorOn = false; }
-  }
+  if (want_extractor)
+    aplicarRelay(ACTUADOR_EXTRACTOR, true);
+  else if (cooling_off_hyst && co2_off_hyst)
+    aplicarRelay(ACTUADOR_EXTRACTOR, false);
 }
 
 // =============================================================================

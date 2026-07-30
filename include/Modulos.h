@@ -164,13 +164,29 @@ void Pantalla_incMenuSeleccion(int delta);
 #define RELAY_INTRACTOR_IP      "192.168.1.103"   // 3) Intractor: meter aire exterior (si T ext < T int y T alta o CO2 alto)
 #define RELAY_EXTRACTOR_IP      "192.168.1.104"   // 4) Extractor: expulsar aire caliente (T alta o CO2 alto)
 #define RELAY_PORT              80
+#define RELAY_PATH_ON           "on"              // Compatible con firmware_rele_esp8266; Tasmota: "cm?cmnd=Power%20On"
+#define RELAY_PATH_OFF          "off"             // Tasmota: "cm?cmnd=Power%20Off"
+#define RELAY_HTTP_TIMEOUT_MS   2000
+#define RELAY_HTTP_RETRIES      1                 // reintentos adicionales tras el primer intento
 #define ACTUADOR_HYST_TEMP      1.0f              // Histéresis temperatura (°C)
 #define ACTUADOR_HYST_HUM       5.0f              // Histéresis humedad (%)
 #define ACTUADOR_HYST_CO2       100.0f            // Histéresis eCO2 (ppm) para intractor/extractor
 
+enum ActuadorId : uint8_t {
+  ACTUADOR_VENTILADOR = 0,
+  ACTUADOR_HUMIDIFICADOR = 1,
+  ACTUADOR_INTRACTOR = 2,
+  ACTUADOR_EXTRACTOR = 3,
+  ACTUADOR_NUM = 4
+};
+
 void Actuadores_init();
 // Evalúa consignas + interior, exterior y aire (eCO2); envía ON/OFF a los cuatro relés por WiFi.
 void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire);
+bool Actuadores_estaOn(uint8_t id);
+bool Actuadores_ultimoOk(uint8_t id);
+int Actuadores_ultimoCodigoHttp(uint8_t id);
+const char* Actuadores_nombreCorto(uint8_t id);
 
 // =============================================================================
 // 7) RED (WiFi + servidor web para móvil)
