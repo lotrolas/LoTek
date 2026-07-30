@@ -25,6 +25,9 @@
 struct LecturaDHT {
   float temperatura;
   float humedad;
+  float temperaturaAvg;  // media móvil EMA
+  float humedadAvg;
+  float vpd;             // kPa (aire), desde media móvil
   bool ok;
 };
 
@@ -42,6 +45,8 @@ struct LecturaAire {
   uint16_t tvoc;       // TVOC ppb
   bool ok;
 };
+
+float Sensores_calcularVpd(float temperaturaC, float humedadPct);
 
 void SensoresCultivo_init();
 LecturaDHT leerDHTInterior();
@@ -75,6 +80,18 @@ void RTC_ajustarCompilacion();
 #define CONSIGNA_DEFAULT_HUM_MAX   70.0f
 #define CONSIGNA_DEFAULT_CO2_MAX   1200.0f
 
+// Defaults fase flora (algo más fresca / CO2 más bajo típico)
+#define CONSIGNA_FLORA_TEMP_MIN    18.0f
+#define CONSIGNA_FLORA_TEMP_MAX    26.0f
+#define CONSIGNA_FLORA_HUM_MIN     40.0f
+#define CONSIGNA_FLORA_HUM_MAX     60.0f
+#define CONSIGNA_FLORA_CO2_MAX     1000.0f
+
+enum FaseCultivo : uint8_t {
+  FASE_VEG = 0,
+  FASE_FLORA = 1
+};
+
 struct AvisosEstado {
   bool tempAlta;
   bool tempBaja;
@@ -85,9 +102,9 @@ struct AvisosEstado {
 
 void Avisos_evaluar(const LecturaDHT& interior, AvisosEstado* estado = nullptr);
 
-// Consignas: get/set editables; persistencia NVS (namespace "consignas")
-void Consignas_init();      // Carga desde NVS (o defaults si no hay datos)
-void Consignas_guardar();   // Guarda en NVS si hubo cambios
+// Consignas: get/set editables; persistencia NVS (namespace "consignas") + bancos por fase
+void Consignas_init();
+void Consignas_guardar();
 float Consignas_getTempMin();
 float Consignas_getTempMax();
 float Consignas_getHumMin();
@@ -98,6 +115,9 @@ void Consignas_setHumMin(float v);
 void Consignas_setHumMax(float v);
 float Consignas_getCO2Max();
 void Consignas_setCO2Max(float v);
+uint8_t Consignas_getFase();
+void Consignas_setFase(uint8_t fase);
+const char* Consignas_nombreFase();
 
 // =============================================================================
 // 4) INTERFAZ USUARIO (encoder KY-040)
@@ -147,7 +167,8 @@ void Pantalla_actualizar(const LecturaDHT* interior, const LecturaDHT* exterior,
 void Pantalla_registrarAviso(uint8_t tipoAviso);
 void Pantalla_scrollAvisos(int delta);
 
-// Vista Consignas: índice de consigna seleccionada (0=Tmin, 1=Tmax, 2=Hmin, 3=Hmax)
+// Vista Consignas: 0=Fase, 1=Tmin, 2=Tmax, 3=Hmin, 4=Hmax, 5=CO2
+#define PANTALLA_CONSIGNA_ITEMS  6
 int Pantalla_getConsignaSeleccionada();
 void Pantalla_setConsignaSeleccionada(int indice);
 void Pantalla_incConsignaValor(int delta);
@@ -245,6 +266,8 @@ struct DatosCultivoWeb {
   LecturaAire aire;
   AvisosEstado avisos;
   char fecha[RTC_ISO_BUF_LEN];
+  uint8_t fase;
+  float vpd;
 };
 
 void Red_init();

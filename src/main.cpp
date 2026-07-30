@@ -63,7 +63,7 @@ void loop() {
   } else if (vista == PANTALLA_VISTA_CONSIGNAS) {
     if (rot != 0) Pantalla_incConsignaValor(rot);
     if (btn) {
-      if (Pantalla_getConsignaSeleccionada() >= 4)
+      if (Pantalla_getConsignaSeleccionada() >= PANTALLA_CONSIGNA_ITEMS - 1)
         Pantalla_setVista(PANTALLA_VISTA_MENU);
       else
         Pantalla_setConsignaSeleccionada(Pantalla_getConsignaSeleccionada() + 1);
@@ -148,9 +148,17 @@ void loop() {
   datosWeb.exterior = exterior;
   datosWeb.avisos = avisosEstado;
   datosWeb.aire = aire;
+  datosWeb.fase = Consignas_getFase();
+  datosWeb.vpd = interior.ok ? interior.vpd : NAN;
   datosWeb.fecha[0] = '\0';
   if (RTC_estaOK())
     RTC_formatearISO(datosWeb.fecha, sizeof(datosWeb.fecha));
+  if (interior.ok) {
+    Serial.print(F("  VPD int: "));
+    Serial.print(interior.vpd, 2);
+    Serial.print(F(" kPa  fase="));
+    Serial.println(Consignas_nombreFase());
+  }
 
 // --------------------- FC-28 Humedad suelo -------------------------------------------------
   Serial.println(F("--- FC-28 Humedad suelo ---"));

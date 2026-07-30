@@ -32,16 +32,15 @@ static ScioSense_ENS160 ens160;
 static Adafruit_AHTX0 aht21;
 static const uint8_t FC28_PINS[FC28_NUM] = { 34, 35, 36, 39 };
 
-static LecturaDHT leerDHT(DHT& dht) {
-  LecturaDHT r = { NAN, NAN, false };
-  float h = dht.readHumidity();
-  float t = dht.readTemperature();
-  if (!isnan(h) && !isnan(t)) {
-    r.temperatura = t;
-    r.humedad = h;
-    r.ok = true;
-  }
-  return r;
+static float emaTempInt = 0.0f, emaHumInt = 0.0f;
+static float emaTempExt = 0.0f, emaHumExt = 0.0f;
+static bool emaIntOk = false, emaExtOk = false;
+
+float Sensores_calcularVpd(float temperaturaC, float humedadPct) {
+  if (isnan(temperaturaC) || isnan(humedadPct)) return NAN;
+  float h = constrain(humedadPct, 0.0f, 100.0f);
+  float svp = 0.6108f * expf((17.67f * temperaturaC) / (temperaturaC + 243.5f));
+  return (1.0f - h / 100.0f) * svp;
 }
 
 void SensoresCultivo_init() {
@@ -53,14 +52,54 @@ void SensoresCultivo_init() {
   ens160.begin();
   ens160.setMode(ENS160_OPMODE_STD);
   aht21.begin();
+  emaIntOk = false;
+  emaExtOk = false;
 }
 
 LecturaDHT leerDHTInterior() {
-  return leerDHT(dhtInterior);
+  LecturaDHT r = { NAN, NAN, NAN, NAN, NAN, false };
+  float h = dhtInterior.readHumidity();
+  float t = dhtInterior.readTemperature();
+  if (!isnan(h) && !isnan(t)) {
+    r.temperatura = t;
+    r.humedad = h;
+    if (!emaIntOk) {
+      emaTempInt = t;
+      emaHumInt = h;
+      emaIntOk = true;
+    } else {
+      emaTempInt = 0.96f * emaTempInt + 0.04f * t;
+      emaHumInt = 0.96f * emaHumInt + 0.04f * h;
+    }
+    r.temperaturaAvg = emaTempInt;
+    r.humedadAvg = emaHumInt;
+    r.vpd = Sensores_calcularVpd(emaTempInt, emaHumInt);
+    r.ok = true;
+  }
+  return r;
 }
 
 LecturaDHT leerDHTExterior() {
-  return leerDHT(dhtExterior);
+  LecturaDHT r = { NAN, NAN, NAN, NAN, NAN, false };
+  float h = dhtExterior.readHumidity();
+  float t = dhtExterior.readTemperature();
+  if (!isnan(h) && !isnan(t)) {
+    r.temperatura = t;
+    r.humedad = h;
+    if (!emaExtOk) {
+      emaTempExt = t;
+      emaHumExt = h;
+      emaExtOk = true;
+    } else {
+      emaTempExt = 0.96f * emaTempExt + 0.04f * t;
+      emaHumExt = 0.96f * emaHumExt + 0.04f * h;
+    }
+    r.temperaturaAvg = emaTempExt;
+    r.humedadAvg = emaHumExt;
+    r.vpd = Sensores_calcularVpd(emaTempExt, emaHumExt);
+    r.ok = true;
+  }
+  return r;
 }
 
 LecturaSuelo leerFC28(uint8_t indice) {
@@ -146,7 +185,7 @@ void RTC_ajustarCompilacion() {
 }
 
 // =============================================================================
-// 3) CONSIGNAS Y AVISOS (variables editables desde pantalla + NVS)
+// 3) CONSIGNAS Y AVISOS (variables editables + NVS + bancos veg/flora)
 // =============================================================================
 
 #define CONSIGNAS_NVS_NS "consignas"
@@ -156,7 +195,11 @@ static float consigna_temp_max = CONSIGNA_DEFAULT_TEMP_MAX;
 static float consigna_hum_min = CONSIGNA_DEFAULT_HUM_MIN;
 static float consigna_hum_max = CONSIGNA_DEFAULT_HUM_MAX;
 static float consigna_co2_max = CONSIGNA_DEFAULT_CO2_MAX;
+static uint8_t consignasFase = FASE_VEG;
 static bool consignasDirty = false;
+
+// Bancos por fase: [fase][0..4] = tmin,tmax,hmin,hmax,co2
+static float consignasBanco[2][5];
 
 static float clampf(float v, float lo, float hi) {
   if (v < lo) return lo;
@@ -164,8 +207,54 @@ static float clampf(float v, float lo, float hi) {
   return v;
 }
 
+static void consignasAplicarBancoActivo() {
+  uint8_t f = (consignasFase > FASE_FLORA) ? FASE_VEG : consignasFase;
+  consigna_temp_min = consignasBanco[f][0];
+  consigna_temp_max = consignasBanco[f][1];
+  consigna_hum_min = consignasBanco[f][2];
+  consigna_hum_max = consignasBanco[f][3];
+  consigna_co2_max = consignasBanco[f][4];
+}
+
+static void consignasGuardarActivoEnBanco() {
+  uint8_t f = (consignasFase > FASE_FLORA) ? FASE_VEG : consignasFase;
+  consignasBanco[f][0] = consigna_temp_min;
+  consignasBanco[f][1] = consigna_temp_max;
+  consignasBanco[f][2] = consigna_hum_min;
+  consignasBanco[f][3] = consigna_hum_max;
+  consignasBanco[f][4] = consigna_co2_max;
+}
+
+static void consignasDefaultsBanco(uint8_t fase) {
+  if (fase == FASE_FLORA) {
+    consignasBanco[FASE_FLORA][0] = CONSIGNA_FLORA_TEMP_MIN;
+    consignasBanco[FASE_FLORA][1] = CONSIGNA_FLORA_TEMP_MAX;
+    consignasBanco[FASE_FLORA][2] = CONSIGNA_FLORA_HUM_MIN;
+    consignasBanco[FASE_FLORA][3] = CONSIGNA_FLORA_HUM_MAX;
+    consignasBanco[FASE_FLORA][4] = CONSIGNA_FLORA_CO2_MAX;
+  } else {
+    consignasBanco[FASE_VEG][0] = CONSIGNA_DEFAULT_TEMP_MIN;
+    consignasBanco[FASE_VEG][1] = CONSIGNA_DEFAULT_TEMP_MAX;
+    consignasBanco[FASE_VEG][2] = CONSIGNA_DEFAULT_HUM_MIN;
+    consignasBanco[FASE_VEG][3] = CONSIGNA_DEFAULT_HUM_MAX;
+    consignasBanco[FASE_VEG][4] = CONSIGNA_DEFAULT_CO2_MAX;
+  }
+}
+
+static void consignasClampActivas() {
+  consigna_temp_min = clampf(consigna_temp_min, 5.0f, 35.0f);
+  consigna_temp_max = clampf(consigna_temp_max, 10.0f, 40.0f);
+  consigna_hum_min = clampf(consigna_hum_min, 0.0f, 99.0f);
+  consigna_hum_max = clampf(consigna_hum_max, 1.0f, 100.0f);
+  consigna_co2_max = clampf(consigna_co2_max, 400.0f, 5000.0f);
+  if (consigna_temp_min > consigna_temp_max) consigna_temp_min = consigna_temp_max;
+  if (consigna_hum_min > consigna_hum_max) consigna_hum_min = consigna_hum_max;
+}
+
 static void Consignas_logActuales(const __FlashStringHelper* prefijo) {
   Serial.print(prefijo);
+  Serial.print(F(" fase="));
+  Serial.print(Consignas_nombreFase());
   Serial.print(F(" Tmin="));
   Serial.print(consigna_temp_min, 1);
   Serial.print(F(" Tmax="));
@@ -178,45 +267,72 @@ static void Consignas_logActuales(const __FlashStringHelper* prefijo) {
   Serial.println(consigna_co2_max, 0);
 }
 
+const char* Consignas_nombreFase() {
+  return consignasFase == FASE_FLORA ? "FLORA" : "VEG";
+}
+
+uint8_t Consignas_getFase() { return consignasFase; }
+
+void Consignas_setFase(uint8_t fase) {
+  if (fase > FASE_FLORA) fase = FASE_VEG;
+  if (fase == consignasFase) return;
+  consignasGuardarActivoEnBanco();
+  consignasFase = fase;
+  consignasAplicarBancoActivo();
+  consignasClampActivas();
+  consignasDirty = true;
+}
+
 void Consignas_init() {
+  consignasDefaultsBanco(FASE_VEG);
+  consignasDefaultsBanco(FASE_FLORA);
+  consignasFase = FASE_VEG;
+
   Preferences prefs;
-  if (!prefs.begin(CONSIGNAS_NVS_NS, true)) {
-    Serial.println(F("Consignas: NVS no disponible, usando defaults"));
-    return;
+  if (prefs.begin(CONSIGNAS_NVS_NS, true)) {
+    consignasFase = prefs.getUChar("fase", FASE_VEG);
+    if (consignasFase > FASE_FLORA) consignasFase = FASE_VEG;
+
+    // Compat: claves antiguas sin prefijo = VEG; flora con prefijo f_
+    consignasBanco[FASE_VEG][0] = prefs.getFloat("tmin", CONSIGNA_DEFAULT_TEMP_MIN);
+    consignasBanco[FASE_VEG][1] = prefs.getFloat("tmax", CONSIGNA_DEFAULT_TEMP_MAX);
+    consignasBanco[FASE_VEG][2] = prefs.getFloat("hmin", CONSIGNA_DEFAULT_HUM_MIN);
+    consignasBanco[FASE_VEG][3] = prefs.getFloat("hmax", CONSIGNA_DEFAULT_HUM_MAX);
+    consignasBanco[FASE_VEG][4] = prefs.getFloat("co2max", CONSIGNA_DEFAULT_CO2_MAX);
+
+    consignasBanco[FASE_FLORA][0] = prefs.getFloat("f_tmin", CONSIGNA_FLORA_TEMP_MIN);
+    consignasBanco[FASE_FLORA][1] = prefs.getFloat("f_tmax", CONSIGNA_FLORA_TEMP_MAX);
+    consignasBanco[FASE_FLORA][2] = prefs.getFloat("f_hmin", CONSIGNA_FLORA_HUM_MIN);
+    consignasBanco[FASE_FLORA][3] = prefs.getFloat("f_hmax", CONSIGNA_FLORA_HUM_MAX);
+    consignasBanco[FASE_FLORA][4] = prefs.getFloat("f_co2max", CONSIGNA_FLORA_CO2_MAX);
+    prefs.end();
   }
-  consigna_temp_min = prefs.getFloat("tmin", CONSIGNA_DEFAULT_TEMP_MIN);
-  consigna_temp_max = prefs.getFloat("tmax", CONSIGNA_DEFAULT_TEMP_MAX);
-  consigna_hum_min = prefs.getFloat("hmin", CONSIGNA_DEFAULT_HUM_MIN);
-  consigna_hum_max = prefs.getFloat("hmax", CONSIGNA_DEFAULT_HUM_MAX);
-  consigna_co2_max = prefs.getFloat("co2max", CONSIGNA_DEFAULT_CO2_MAX);
-  prefs.end();
 
-  consigna_temp_min = clampf(consigna_temp_min, 5.0f, 35.0f);
-  consigna_temp_max = clampf(consigna_temp_max, 10.0f, 40.0f);
-  consigna_hum_min = clampf(consigna_hum_min, 0.0f, 99.0f);
-  consigna_hum_max = clampf(consigna_hum_max, 1.0f, 100.0f);
-  consigna_co2_max = clampf(consigna_co2_max, 400.0f, 5000.0f);
-  if (consigna_temp_min > consigna_temp_max)
-    consigna_temp_min = consigna_temp_max;
-  if (consigna_hum_min > consigna_hum_max)
-    consigna_hum_min = consigna_hum_max;
-
+  consignasAplicarBancoActivo();
+  consignasClampActivas();
   consignasDirty = false;
   Consignas_logActuales(F("Consignas: cargadas desde NVS."));
 }
 
 void Consignas_guardar() {
   if (!consignasDirty) return;
+  consignasGuardarActivoEnBanco();
   Preferences prefs;
   if (!prefs.begin(CONSIGNAS_NVS_NS, false)) {
     Serial.println(F("Consignas: error abriendo NVS para guardar"));
     return;
   }
-  prefs.putFloat("tmin", consigna_temp_min);
-  prefs.putFloat("tmax", consigna_temp_max);
-  prefs.putFloat("hmin", consigna_hum_min);
-  prefs.putFloat("hmax", consigna_hum_max);
-  prefs.putFloat("co2max", consigna_co2_max);
+  prefs.putUChar("fase", consignasFase);
+  prefs.putFloat("tmin", consignasBanco[FASE_VEG][0]);
+  prefs.putFloat("tmax", consignasBanco[FASE_VEG][1]);
+  prefs.putFloat("hmin", consignasBanco[FASE_VEG][2]);
+  prefs.putFloat("hmax", consignasBanco[FASE_VEG][3]);
+  prefs.putFloat("co2max", consignasBanco[FASE_VEG][4]);
+  prefs.putFloat("f_tmin", consignasBanco[FASE_FLORA][0]);
+  prefs.putFloat("f_tmax", consignasBanco[FASE_FLORA][1]);
+  prefs.putFloat("f_hmin", consignasBanco[FASE_FLORA][2]);
+  prefs.putFloat("f_hmax", consignasBanco[FASE_FLORA][3]);
+  prefs.putFloat("f_co2max", consignasBanco[FASE_FLORA][4]);
   prefs.end();
   consignasDirty = false;
   Consignas_logActuales(F("Consignas: guardadas en NVS."));
@@ -518,7 +634,8 @@ void Pantalla_scrollAvisos(int delta) {
 
 int Pantalla_getConsignaSeleccionada() { return pantallaConsignaSeleccionada; }
 void Pantalla_setConsignaSeleccionada(int indice) {
-  if (indice >= 0 && indice <= 4) pantallaConsignaSeleccionada = indice;
+  if (indice >= 0 && indice < PANTALLA_CONSIGNA_ITEMS)
+    pantallaConsignaSeleccionada = indice;
 }
 
 int Pantalla_getMenuSeleccionada() { return pantallaMenuSeleccionada; }
@@ -533,22 +650,25 @@ void Pantalla_incConsignaValor(int delta) {
   float v;
   switch (pantallaConsignaSeleccionada) {
     case 0:
-      v = Consignas_getTempMin() + 0.5f * delta;
-      Consignas_setTempMin(v < 5.0f ? 5.0f : (v > 35.0f ? 35.0f : v));
+      Consignas_setFase(Consignas_getFase() == FASE_VEG ? FASE_FLORA : FASE_VEG);
       break;
     case 1:
-      v = Consignas_getTempMax() + 0.5f * delta;
-      Consignas_setTempMax(v < 10.0f ? 10.0f : (v > 40.0f ? 40.0f : v));
+      v = Consignas_getTempMin() + 0.5f * delta;
+      Consignas_setTempMin(v);
       break;
     case 2:
-      v = Consignas_getHumMin() + 1.0f * delta;
-      Consignas_setHumMin(v < 0.0f ? 0.0f : (v > 99.0f ? 99.0f : v));
+      v = Consignas_getTempMax() + 0.5f * delta;
+      Consignas_setTempMax(v);
       break;
     case 3:
-      v = Consignas_getHumMax() + 1.0f * delta;
-      Consignas_setHumMax(v < 1.0f ? 1.0f : (v > 100.0f ? 100.0f : v));
+      v = Consignas_getHumMin() + 1.0f * delta;
+      Consignas_setHumMin(v);
       break;
     case 4:
+      v = Consignas_getHumMax() + 1.0f * delta;
+      Consignas_setHumMax(v);
+      break;
+    case 5:
       v = Consignas_getCO2Max() + 50.0f * delta;
       Consignas_setCO2Max(v);
       break;
@@ -634,28 +754,34 @@ static void dibujarVistaEstado(const LecturaDHT* interior, const LecturaDHT* ext
                                const LecturaSuelo* suelo, const LecturaAire* aire) {
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
-  drawText(0, 10, "LOTEK BAKARREAN");
+  char titulo[22];
+  snprintf(titulo, sizeof(titulo), "LOTEK %s", Consignas_nombreFase());
+  drawText(0, 10, titulo);
   char buf[24];
-  drawText(0, 24, "Int:");
+  drawText(0, 22, "Int:");
   if (interior && interior->ok) {
     snprintf(buf, sizeof(buf), "%.1fC %.0f%%", interior->temperatura, interior->humedad);
-    drawText(36, 24, buf);
-  } else drawText(36, 24, "--");
-  drawText(0, 38, "Ext:");
+    drawText(36, 22, buf);
+  } else drawText(36, 22, "--");
+  drawText(0, 34, "Ext:");
   if (exterior && exterior->ok) {
     snprintf(buf, sizeof(buf), "%.1fC %.0f%%", exterior->temperatura, exterior->humedad);
-    drawText(36, 38, buf);
-  } else drawText(36, 38, "--");
-  drawText(0, 52, "Suelo:");
+    drawText(36, 34, buf);
+  } else drawText(36, 34, "--");
+  drawText(0, 46, "Suelo:");
   if (suelo && suelo[0].ok) {
     snprintf(buf, sizeof(buf), "%d%%", suelo[0].porcentaje);
-    drawText(42, 52, buf);
+    drawText(42, 46, buf);
   }
-  drawText(0, 60, "Aire:");
+  if (interior && interior->ok && !isnan(interior->vpd)) {
+    snprintf(buf, sizeof(buf), "VPD%.2f", (double)interior->vpd);
+    drawText(72, 46, buf);
+  }
+  drawText(0, 58, "Aire:");
   if (aire && aire->ok) {
-    snprintf(buf, sizeof(buf), "AQI%d eCO2%u", aire->aqi, (unsigned)aire->eco2);
-    drawText(36, 60, buf);
-  } else drawText(36, 60, "--");
+    snprintf(buf, sizeof(buf), "AQI%d %u", aire->aqi, (unsigned)aire->eco2);
+    drawText(36, 58, buf);
+  } else drawText(36, 58, "--");
   u8g2.sendBuffer();
 }
 
@@ -712,26 +838,39 @@ static void dibujarVistaAvisos() {
 static void dibujarVistaConsignas() {
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
-  drawText(0, 10, "--- Consignas ---");
+  char titulo[22];
+  snprintf(titulo, sizeof(titulo), "--- Cons. %s ---", Consignas_nombreFase());
+  drawText(0, 10, titulo);
+
+  const int visible = 5;
+  int start = pantallaConsignaSeleccionada - 2;
+  if (start < 0) start = 0;
+  int maxStart = PANTALLA_CONSIGNA_ITEMS - visible;
+  if (maxStart < 0) maxStart = 0;
+  if (start > maxStart) start = maxStart;
+
   char buf[28];
-  const char* pref[] = { "Tmin", "Tmax", "Hmin", "Hmax", "CO2" };
-  for (int i = 0; i < 5; i++) {
-    int y = 22 + i * 10;
-    if (i == pantallaConsignaSeleccionada)
-      drawText(0, y, ">");
-    if (i < 4) {
-      float v = i == 0 ? Consignas_getTempMin() : i == 1 ? Consignas_getTempMax() : i == 2 ? Consignas_getHumMin() : Consignas_getHumMax();
-      snprintf(buf, sizeof(buf), "%s %.1f", pref[i], (double)v);
+  for (int row = 0; row < visible; row++) {
+    int i = start + row;
+    if (i >= PANTALLA_CONSIGNA_ITEMS) break;
+    int y = 22 + row * 8;
+    if (i == pantallaConsignaSeleccionada) drawText(0, y, ">");
+    if (i == 0) {
+      snprintf(buf, sizeof(buf), "Fase %s", Consignas_nombreFase());
       drawText(8, y, buf);
-      drawText(i < 2 ? 70 : 72, y, i < 2 ? "C" : "%");
+    } else if (i <= 4) {
+      float v = i == 1 ? Consignas_getTempMin() : i == 2 ? Consignas_getTempMax()
+               : i == 3 ? Consignas_getHumMin() : Consignas_getHumMax();
+      const char* pref = i == 1 ? "Tmin" : i == 2 ? "Tmax" : i == 3 ? "Hmin" : "Hmax";
+      snprintf(buf, sizeof(buf), "%s %.1f%s", pref, (double)v, (i <= 2) ? "C" : "%");
+      drawText(8, y, buf);
     } else {
       snprintf(buf, sizeof(buf), "CO2 %.0f ppm", (double)Consignas_getCO2Max());
       drawText(8, y, buf);
     }
   }
-  // En algunos ST7565 la zona baja recorta 2-3 filas; usamos fuente más compacta y subimos baseline.
   u8g2.setFont(u8g2_font_5x7_tf);
-  drawText(0, 58, "Gira:valor Pulsar:sig");
+  drawText(0, 62, "Gira:valor Pulsar:sig");
   u8g2.sendBuffer();
 }
 
@@ -1206,18 +1345,22 @@ static void enviarJSON() {
     server.send(503, F("application/json"), F("{\"error\":\"Datos no disponibles\"}"));
     return;
   }
-  StaticJsonDocument<1024> doc;
+  StaticJsonDocument<1536> doc;
   JsonObject dhtInt = doc.createNestedObject("dht_interior");
   dhtInt["ok"] = datosWeb.interior.ok;
   if (datosWeb.interior.ok) {
     dhtInt["temperatura"] = round(datosWeb.interior.temperatura * 10) / 10.0;
     dhtInt["humedad"] = round(datosWeb.interior.humedad * 10) / 10.0;
+    dhtInt["temp_avg"] = round(datosWeb.interior.temperaturaAvg * 10) / 10.0;
+    dhtInt["hum_avg"] = round(datosWeb.interior.humedadAvg * 10) / 10.0;
+    dhtInt["vpd"] = round(datosWeb.interior.vpd * 100) / 100.0;
   }
   JsonObject dhtExt = doc.createNestedObject("dht_exterior");
   dhtExt["ok"] = datosWeb.exterior.ok;
   if (datosWeb.exterior.ok) {
     dhtExt["temperatura"] = round(datosWeb.exterior.temperatura * 10) / 10.0;
     dhtExt["humedad"] = round(datosWeb.exterior.humedad * 10) / 10.0;
+    dhtExt["vpd"] = round(datosWeb.exterior.vpd * 100) / 100.0;
   }
   JsonArray suelo = doc.createNestedArray("suelo");
   for (int i = 0; i < FC28_NUM; i++) {
@@ -1241,7 +1384,73 @@ static void enviarJSON() {
   avisos["humAlta"] = datosWeb.avisos.humAlta;
   avisos["humBaja"] = datosWeb.avisos.humBaja;
   doc["fecha"] = datosWeb.fecha;
+  doc["fase"] = Consignas_nombreFase();
+  doc["fase_id"] = datosWeb.fase;
+  if (!isnan(datosWeb.vpd))
+    doc["vpd"] = round(datosWeb.vpd * 100) / 100.0;
 
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleActuadoresGet() {
+  if (!requiereSesion(true)) return;
+  StaticJsonDocument<512> doc;
+  doc["fase"] = Consignas_nombreFase();
+  JsonArray arr = doc.createNestedArray("actuadores");
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    JsonObject o = arr.createNestedObject();
+    o["id"] = i;
+    o["nombre"] = Actuadores_nombreCorto(i);
+    o["modo"] = Actuadores_getModo(i);
+    o["on"] = Actuadores_estaOn(i);
+    o["ok"] = Actuadores_ultimoOk(i);
+    o["http"] = Actuadores_ultimoCodigoHttp(i);
+  }
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleActuadoresPost() {
+  if (!requiereSesion(true)) return;
+  if (!server.hasArg("id") || !server.hasArg("modo")) {
+    server.send(400, F("application/json"), F("{\"error\":\"Faltan id y modo\"}"));
+    return;
+  }
+  int id = server.arg("id").toInt();
+  int modo = server.arg("modo").toInt();
+  if (id < 0 || id >= ACTUADOR_NUM || modo < 0 || modo > 2) {
+    server.send(400, F("application/json"), F("{\"error\":\"id o modo invalido\"}"));
+    return;
+  }
+  Actuadores_setModo((uint8_t)id, (uint8_t)modo);
+  Actuadores_guardar();
+  StaticJsonDocument<192> doc;
+  doc["ok"] = true;
+  doc["id"] = id;
+  doc["modo"] = Actuadores_getModo((uint8_t)id);
+  doc["on"] = Actuadores_estaOn((uint8_t)id);
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleFasePost() {
+  if (!requiereSesion(true)) return;
+  if (!server.hasArg("fase")) {
+    server.send(400, F("application/json"), F("{\"error\":\"Falta fase\"}"));
+    return;
+  }
+  String f = server.arg("fase");
+  f.toUpperCase();
+  uint8_t fase = (f == "FLORA" || f == "1") ? FASE_FLORA : FASE_VEG;
+  Consignas_setFase(fase);
+  Consignas_guardar();
+  StaticJsonDocument<128> doc;
+  doc["ok"] = true;
+  doc["fase"] = Consignas_nombreFase();
   String out;
   serializeJson(doc, out);
   server.send(200, F("application/json"), out);
@@ -1298,32 +1507,73 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
     h1{font-size:1.3rem;margin:0 0 12px;color:#7ee787}
     .card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:10px}
     .card h2{font-size:0.95rem;margin:0 0 8px;color:#8b949e}
-    .row{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0}
+    .row{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0;align-items:center}
     .badge{display:inline-block;padding:4px 10px;border-radius:6px;font-size:0.9rem;font-weight:600}
     .ok{background:#238636;color:#fff}
     .warn{background:#9e6a03;color:#fff}
     .err{background:#da3633;color:#fff}
     .muted{color:#8b949e;font-size:0.85rem}
-    #fecha{margin-bottom:12px;color:#8b949e;font-size:0.9rem}
+    #fecha{margin-bottom:8px;color:#8b949e;font-size:0.9rem}
     .aviso{background:#9e6a03;color:#fff;padding:6px 10px;border-radius:6px;margin:4px 0;font-size:0.9rem}
+    .btn{border:1px solid #30363d;background:#21262d;color:#e6edf3;padding:6px 10px;border-radius:6px;font-size:0.85rem;cursor:pointer}
+    .btn.on{background:#238636;border-color:#238636}
+    .act{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0;padding-bottom:8px;border-bottom:1px solid #30363d}
+    .act:last-child{border-bottom:0}
+    .name{min-width:42px;font-weight:600}
   </style>
 </head>
 <body>
   <h1>LOTEK BAKARREAN</h1>
   <div id="fecha">--</div>
+  <div class="row" style="margin-bottom:10px">
+    <span class="badge warn" id="fase">--</span>
+    <span class="badge ok" id="vpd">VPD --</span>
+    <button class="btn" type="button" onclick="setFase('VEG')">VEG</button>
+    <button class="btn" type="button" onclick="setFase('FLORA')">FLORA</button>
+  </div>
   <div id="avisos"></div>
   <div class="card"><h2>DHT Interior</h2><div id="dht-int"></div></div>
   <div class="card"><h2>DHT Exterior</h2><div id="dht-ext"></div></div>
   <div class="card"><h2>Humedad suelo (FC-28)</h2><div id="suelo"></div></div>
   <div class="card"><h2>Calidad aire (ENS160)</h2><div id="aire"></div></div>
+  <div class="card"><h2>Actuadores</h2><div id="acts" class="muted">Cargando…</div></div>
   <p style="margin-top:12px"><a href="/wifi" style="color:#8b949e;font-size:0.9rem">WiFi</a>
   · <a href="/logout" style="color:#8b949e;font-size:0.9rem">Cerrar sesión</a></p>
   <script>
-    function fmt(v){ return v!=null?Number(v).toFixed(1):'--'; }
+    function fmt(v,n){ n=n==null?1:n; return v!=null&&!isNaN(v)?Number(v).toFixed(n):'--'; }
+    function modoLabel(m){ return m==1?'On':m==2?'Off':'Aut'; }
+    function setFase(f){
+      fetch('/api/fase',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'fase='+encodeURIComponent(f)})
+        .then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); })
+        .then(()=>{ actualizar(); actRefresh(); });
+    }
+    function setModo(id,modo){
+      fetch('/api/actuadores',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'id='+id+'&modo='+modo})
+        .then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); })
+        .then(()=>actRefresh());
+    }
+    function actRefresh(){
+      fetch('/api/actuadores',{credentials:'same-origin'}).then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); }).then(d=>{
+        if(!d||!d.actuadores) return;
+        var h='';
+        d.actuadores.forEach(function(a){
+          h+='<div class="act"><span class="name">'+a.nombre+'</span>';
+          h+='<span class="badge '+(a.on?'ok':'warn')+'">'+(a.on?'ON':'OFF')+'</span>';
+          h+='<span class="badge '+(a.ok?'ok':'err')+'">'+(a.ok?'OK':'ERR')+'</span>';
+          [0,1,2].forEach(function(m){
+            h+='<button class="btn'+(a.modo===m?' on':'')+'" type="button" onclick="setModo('+a.id+','+m+')">'+modoLabel(m)+'</button>';
+          });
+          h+='</div>';
+        });
+        document.getElementById('acts').innerHTML=h;
+      }).catch(function(){});
+    }
     function actualizar(){
       fetch('/api/datos', { credentials: 'same-origin' }).then(r=>{ if(r.status===401){ location.href='/login'; return; } return r.json(); }).then(d=>{
         if(!d) return;
         document.getElementById('fecha').textContent = d.fecha || '--';
+        document.getElementById('fase').textContent = d.fase || '--';
+        document.getElementById('vpd').textContent = 'VPD '+fmt(d.vpd,2)+' kPa';
         var av='';
         if(d.avisos&&(d.avisos.tempAlta||d.avisos.tempBaja||d.avisos.humAlta||d.avisos.humBaja)){
           if(d.avisos.tempAlta)av+='<div class="aviso">Temperatura alta</div>';
@@ -1333,7 +1583,7 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
         }
         document.getElementById('avisos').innerHTML=av||'<span class="muted">Sin avisos</span>';
         if(d.dht_interior&&d.dht_interior.ok)
-          document.getElementById('dht-int').innerHTML='<div class="row"><span class="badge ok">'+fmt(d.dht_interior.temperatura)+' °C</span><span class="badge ok">'+fmt(d.dht_interior.humedad)+' %</span></div>';
+          document.getElementById('dht-int').innerHTML='<div class="row"><span class="badge ok">'+fmt(d.dht_interior.temperatura)+' °C</span><span class="badge ok">'+fmt(d.dht_interior.humedad)+' %</span><span class="badge ok">avg '+fmt(d.dht_interior.temp_avg)+'/'+fmt(d.dht_interior.hum_avg)+'</span></div>';
         else document.getElementById('dht-int').innerHTML='<span class="muted">Sin datos</span>';
         if(d.dht_exterior&&d.dht_exterior.ok)
           document.getElementById('dht-ext').innerHTML='<div class="row"><span class="badge ok">'+fmt(d.dht_exterior.temperatura)+' °C</span><span class="badge ok">'+fmt(d.dht_exterior.humedad)+' %</span></div>';
@@ -1351,7 +1601,9 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
       }).catch(()=>{ document.getElementById('fecha').textContent='Error conexión'; });
     }
     actualizar();
+    actRefresh();
     setInterval(actualizar,5000);
+    setInterval(actRefresh,5000);
   </script>
 </body>
 </html>
@@ -1612,6 +1864,9 @@ void Red_init() {
   server.on("/login", HTTP_POST, handleLoginPost);
   server.on("/logout", handleLogout);
   server.on("/api/datos", enviarJSON);
+  server.on("/api/actuadores", HTTP_GET, handleActuadoresGet);
+  server.on("/api/actuadores", HTTP_POST, handleActuadoresPost);
+  server.on("/api/fase", HTTP_POST, handleFasePost);
   server.on("/wifi", HTTP_GET, handleWifiGet);
   server.on("/wifi", HTTP_POST, handleWifiPost);
   server.on("/api/wifi", HTTP_GET, handleWifiApi);
