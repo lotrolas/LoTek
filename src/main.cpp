@@ -17,6 +17,7 @@ void setup() {
   Serial.println(F("\n=== LOTEK BAKARREAN - Controlador cultivo interior ===\n"));
 
   SensoresCultivo_init();
+  Consignas_init();
   if (RTC_init()) {
     Serial.println(F("RTC DS3231 OK"));
     if (RTC_estaOK()) {
@@ -62,13 +63,27 @@ void loop() {
   } else if (vista == PANTALLA_VISTA_CONSIGNAS) {
     if (rot != 0) Pantalla_incConsignaValor(rot);
     if (btn) {
-      if (Pantalla_getConsignaSeleccionada() >= 4)
+      if (Pantalla_getConsignaSeleccionada() >= PANTALLA_CONSIGNA_ITEMS - 1)
         Pantalla_setVista(PANTALLA_VISTA_MENU);
       else
         Pantalla_setConsignaSeleccionada(Pantalla_getConsignaSeleccionada() + 1);
     }
-  } else if (vista == PANTALLA_VISTA_ACTUADORES || vista == PANTALLA_VISTA_RTC) {
-    if (btn) Pantalla_setVista(PANTALLA_VISTA_MENU);
+  } else if (vista == PANTALLA_VISTA_ACTUADORES) {
+    if (rot != 0) Pantalla_incActuadorValor(rot);
+    if (btn) {
+      if (Pantalla_getActuadorSeleccionado() >= PANTALLA_ACTUADOR_ITEMS - 1)
+        Pantalla_setVista(PANTALLA_VISTA_MENU);
+      else
+        Pantalla_setActuadorSeleccionado(Pantalla_getActuadorSeleccionado() + 1);
+    }
+  } else if (vista == PANTALLA_VISTA_RTC) {
+    if (rot != 0) Pantalla_incRtcValor(rot);
+    if (btn) {
+      if (Pantalla_getRtcSeleccionado() >= PANTALLA_RTC_ITEMS - 1)
+        Pantalla_setVista(PANTALLA_VISTA_MENU);
+      else
+        Pantalla_setRtcSeleccionado(Pantalla_getRtcSeleccionado() + 1);
+    }
   }
 
   // UI fluida: refresco frecuente de la pantalla/ruleta.
@@ -133,9 +148,17 @@ void loop() {
   datosWeb.exterior = exterior;
   datosWeb.avisos = avisosEstado;
   datosWeb.aire = aire;
+  datosWeb.fase = Consignas_getFase();
+  datosWeb.vpd = interior.ok ? interior.vpd : NAN;
   datosWeb.fecha[0] = '\0';
   if (RTC_estaOK())
     RTC_formatearISO(datosWeb.fecha, sizeof(datosWeb.fecha));
+  if (interior.ok) {
+    Serial.print(F("  VPD int: "));
+    Serial.print(interior.vpd, 2);
+    Serial.print(F(" kPa  fase="));
+    Serial.println(Consignas_nombreFase());
+  }
 
 // --------------------- FC-28 Humedad suelo -------------------------------------------------
   Serial.println(F("--- FC-28 Humedad suelo ---"));
