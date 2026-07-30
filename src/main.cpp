@@ -17,6 +17,7 @@ void setup() {
   Serial.println(F("\n=== LOTEK BAKARREAN - Controlador cultivo interior ===\n"));
 
   SensoresCultivo_init();
+  Consignas_init();
   if (RTC_init()) {
     Serial.println(F("RTC DS3231 OK"));
     if (RTC_estaOK()) {
