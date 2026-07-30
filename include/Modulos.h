@@ -80,16 +80,31 @@ void RTC_ajustarCompilacion();
 #define CONSIGNA_DEFAULT_HUM_MAX   70.0f
 #define CONSIGNA_DEFAULT_CO2_MAX   1200.0f
 
-// Defaults fase flora (algo más fresca / CO2 más bajo típico)
+// Defaults por fase (además de VEG = CONSIGNA_DEFAULT_*)
+#define CONSIGNA_GERM_TEMP_MIN     20.0f
+#define CONSIGNA_GERM_TEMP_MAX     28.0f
+#define CONSIGNA_GERM_HUM_MIN      65.0f
+#define CONSIGNA_GERM_HUM_MAX      80.0f
+#define CONSIGNA_GERM_CO2_MAX      1200.0f
+
 #define CONSIGNA_FLORA_TEMP_MIN    18.0f
 #define CONSIGNA_FLORA_TEMP_MAX    26.0f
 #define CONSIGNA_FLORA_HUM_MIN     40.0f
 #define CONSIGNA_FLORA_HUM_MAX     60.0f
 #define CONSIGNA_FLORA_CO2_MAX     1000.0f
 
+#define CONSIGNA_MADUR_TEMP_MIN    16.0f
+#define CONSIGNA_MADUR_TEMP_MAX    24.0f
+#define CONSIGNA_MADUR_HUM_MIN     35.0f
+#define CONSIGNA_MADUR_HUM_MAX     50.0f
+#define CONSIGNA_MADUR_CO2_MAX     900.0f
+
 enum FaseCultivo : uint8_t {
-  FASE_VEG = 0,
-  FASE_FLORA = 1
+  FASE_GERM = 0,   // Germinación / plántula
+  FASE_VEG = 1,    // Vegetativo
+  FASE_FLORA = 2,  // Floración
+  FASE_MADUR = 3,  // Maduración
+  FASE_NUM = 4
 };
 
 struct AvisosEstado {

@@ -199,7 +199,7 @@ static uint8_t consignasFase = FASE_VEG;
 static bool consignasDirty = false;
 
 // Bancos por fase: [fase][0..4] = tmin,tmax,hmin,hmax,co2
-static float consignasBanco[2][5];
+static float consignasBanco[FASE_NUM][5];
 
 static float clampf(float v, float lo, float hi) {
   if (v < lo) return lo;
@@ -207,8 +207,12 @@ static float clampf(float v, float lo, float hi) {
   return v;
 }
 
+static uint8_t consignasFaseValida(uint8_t f) {
+  return (f < FASE_NUM) ? f : FASE_VEG;
+}
+
 static void consignasAplicarBancoActivo() {
-  uint8_t f = (consignasFase > FASE_FLORA) ? FASE_VEG : consignasFase;
+  uint8_t f = consignasFaseValida(consignasFase);
   consigna_temp_min = consignasBanco[f][0];
   consigna_temp_max = consignasBanco[f][1];
   consigna_hum_min = consignasBanco[f][2];
@@ -217,7 +221,7 @@ static void consignasAplicarBancoActivo() {
 }
 
 static void consignasGuardarActivoEnBanco() {
-  uint8_t f = (consignasFase > FASE_FLORA) ? FASE_VEG : consignasFase;
+  uint8_t f = consignasFaseValida(consignasFase);
   consignasBanco[f][0] = consigna_temp_min;
   consignasBanco[f][1] = consigna_temp_max;
   consignasBanco[f][2] = consigna_hum_min;
@@ -226,18 +230,36 @@ static void consignasGuardarActivoEnBanco() {
 }
 
 static void consignasDefaultsBanco(uint8_t fase) {
-  if (fase == FASE_FLORA) {
-    consignasBanco[FASE_FLORA][0] = CONSIGNA_FLORA_TEMP_MIN;
-    consignasBanco[FASE_FLORA][1] = CONSIGNA_FLORA_TEMP_MAX;
-    consignasBanco[FASE_FLORA][2] = CONSIGNA_FLORA_HUM_MIN;
-    consignasBanco[FASE_FLORA][3] = CONSIGNA_FLORA_HUM_MAX;
-    consignasBanco[FASE_FLORA][4] = CONSIGNA_FLORA_CO2_MAX;
-  } else {
-    consignasBanco[FASE_VEG][0] = CONSIGNA_DEFAULT_TEMP_MIN;
-    consignasBanco[FASE_VEG][1] = CONSIGNA_DEFAULT_TEMP_MAX;
-    consignasBanco[FASE_VEG][2] = CONSIGNA_DEFAULT_HUM_MIN;
-    consignasBanco[FASE_VEG][3] = CONSIGNA_DEFAULT_HUM_MAX;
-    consignasBanco[FASE_VEG][4] = CONSIGNA_DEFAULT_CO2_MAX;
+  switch (fase) {
+    case FASE_GERM:
+      consignasBanco[FASE_GERM][0] = CONSIGNA_GERM_TEMP_MIN;
+      consignasBanco[FASE_GERM][1] = CONSIGNA_GERM_TEMP_MAX;
+      consignasBanco[FASE_GERM][2] = CONSIGNA_GERM_HUM_MIN;
+      consignasBanco[FASE_GERM][3] = CONSIGNA_GERM_HUM_MAX;
+      consignasBanco[FASE_GERM][4] = CONSIGNA_GERM_CO2_MAX;
+      break;
+    case FASE_FLORA:
+      consignasBanco[FASE_FLORA][0] = CONSIGNA_FLORA_TEMP_MIN;
+      consignasBanco[FASE_FLORA][1] = CONSIGNA_FLORA_TEMP_MAX;
+      consignasBanco[FASE_FLORA][2] = CONSIGNA_FLORA_HUM_MIN;
+      consignasBanco[FASE_FLORA][3] = CONSIGNA_FLORA_HUM_MAX;
+      consignasBanco[FASE_FLORA][4] = CONSIGNA_FLORA_CO2_MAX;
+      break;
+    case FASE_MADUR:
+      consignasBanco[FASE_MADUR][0] = CONSIGNA_MADUR_TEMP_MIN;
+      consignasBanco[FASE_MADUR][1] = CONSIGNA_MADUR_TEMP_MAX;
+      consignasBanco[FASE_MADUR][2] = CONSIGNA_MADUR_HUM_MIN;
+      consignasBanco[FASE_MADUR][3] = CONSIGNA_MADUR_HUM_MAX;
+      consignasBanco[FASE_MADUR][4] = CONSIGNA_MADUR_CO2_MAX;
+      break;
+    case FASE_VEG:
+    default:
+      consignasBanco[FASE_VEG][0] = CONSIGNA_DEFAULT_TEMP_MIN;
+      consignasBanco[FASE_VEG][1] = CONSIGNA_DEFAULT_TEMP_MAX;
+      consignasBanco[FASE_VEG][2] = CONSIGNA_DEFAULT_HUM_MIN;
+      consignasBanco[FASE_VEG][3] = CONSIGNA_DEFAULT_HUM_MAX;
+      consignasBanco[FASE_VEG][4] = CONSIGNA_DEFAULT_CO2_MAX;
+      break;
   }
 }
 
@@ -268,13 +290,19 @@ static void Consignas_logActuales(const __FlashStringHelper* prefijo) {
 }
 
 const char* Consignas_nombreFase() {
-  return consignasFase == FASE_FLORA ? "FLORA" : "VEG";
+  switch (consignasFase) {
+    case FASE_GERM:  return "GERM";
+    case FASE_FLORA: return "FLOR";
+    case FASE_MADUR: return "MADU";
+    case FASE_VEG:
+    default:         return "VEG";
+  }
 }
 
 uint8_t Consignas_getFase() { return consignasFase; }
 
 void Consignas_setFase(uint8_t fase) {
-  if (fase > FASE_FLORA) fase = FASE_VEG;
+  fase = consignasFaseValida(fase);
   if (fase == consignasFase) return;
   consignasGuardarActivoEnBanco();
   consignasFase = fase;
@@ -283,28 +311,56 @@ void Consignas_setFase(uint8_t fase) {
   consignasDirty = true;
 }
 
+static void consignasLoadBancoPrefs(Preferences& prefs, uint8_t fase,
+                                   const char* k0, const char* k1, const char* k2,
+                                   const char* k3, const char* k4,
+                                   float d0, float d1, float d2, float d3, float d4) {
+  consignasBanco[fase][0] = prefs.getFloat(k0, d0);
+  consignasBanco[fase][1] = prefs.getFloat(k1, d1);
+  consignasBanco[fase][2] = prefs.getFloat(k2, d2);
+  consignasBanco[fase][3] = prefs.getFloat(k3, d3);
+  consignasBanco[fase][4] = prefs.getFloat(k4, d4);
+}
+
 void Consignas_init() {
-  consignasDefaultsBanco(FASE_VEG);
-  consignasDefaultsBanco(FASE_FLORA);
+  for (uint8_t f = 0; f < FASE_NUM; f++)
+    consignasDefaultsBanco(f);
   consignasFase = FASE_VEG;
 
   Preferences prefs;
   if (prefs.begin(CONSIGNAS_NVS_NS, true)) {
-    consignasFase = prefs.getUChar("fase", FASE_VEG);
-    if (consignasFase > FASE_FLORA) consignasFase = FASE_VEG;
-
-    // Compat: claves antiguas sin prefijo = VEG; flora con prefijo f_
-    consignasBanco[FASE_VEG][0] = prefs.getFloat("tmin", CONSIGNA_DEFAULT_TEMP_MIN);
-    consignasBanco[FASE_VEG][1] = prefs.getFloat("tmax", CONSIGNA_DEFAULT_TEMP_MAX);
-    consignasBanco[FASE_VEG][2] = prefs.getFloat("hmin", CONSIGNA_DEFAULT_HUM_MIN);
-    consignasBanco[FASE_VEG][3] = prefs.getFloat("hmax", CONSIGNA_DEFAULT_HUM_MAX);
-    consignasBanco[FASE_VEG][4] = prefs.getFloat("co2max", CONSIGNA_DEFAULT_CO2_MAX);
-
-    consignasBanco[FASE_FLORA][0] = prefs.getFloat("f_tmin", CONSIGNA_FLORA_TEMP_MIN);
-    consignasBanco[FASE_FLORA][1] = prefs.getFloat("f_tmax", CONSIGNA_FLORA_TEMP_MAX);
-    consignasBanco[FASE_FLORA][2] = prefs.getFloat("f_hmin", CONSIGNA_FLORA_HUM_MIN);
-    consignasBanco[FASE_FLORA][3] = prefs.getFloat("f_hmax", CONSIGNA_FLORA_HUM_MAX);
-    consignasBanco[FASE_FLORA][4] = prefs.getFloat("f_co2max", CONSIGNA_FLORA_CO2_MAX);
+    uint8_t ver = prefs.getUChar("fase_v", 1);
+    if (ver < 2) {
+      // Migración desde esquema de 2 fases (0=VEG, 1=FLORA)
+      consignasLoadBancoPrefs(prefs, FASE_VEG,
+        "tmin", "tmax", "hmin", "hmax", "co2max",
+        CONSIGNA_DEFAULT_TEMP_MIN, CONSIGNA_DEFAULT_TEMP_MAX,
+        CONSIGNA_DEFAULT_HUM_MIN, CONSIGNA_DEFAULT_HUM_MAX, CONSIGNA_DEFAULT_CO2_MAX);
+      consignasLoadBancoPrefs(prefs, FASE_FLORA,
+        "f_tmin", "f_tmax", "f_hmin", "f_hmax", "f_co2max",
+        CONSIGNA_FLORA_TEMP_MIN, CONSIGNA_FLORA_TEMP_MAX,
+        CONSIGNA_FLORA_HUM_MIN, CONSIGNA_FLORA_HUM_MAX, CONSIGNA_FLORA_CO2_MAX);
+      uint8_t oldFase = prefs.getUChar("fase", 0);
+      consignasFase = (oldFase == 1) ? FASE_FLORA : FASE_VEG;
+    } else {
+      consignasFase = consignasFaseValida(prefs.getUChar("fase", FASE_VEG));
+      consignasLoadBancoPrefs(prefs, FASE_GERM,
+        "g_tmin", "g_tmax", "g_hmin", "g_hmax", "g_co2max",
+        CONSIGNA_GERM_TEMP_MIN, CONSIGNA_GERM_TEMP_MAX,
+        CONSIGNA_GERM_HUM_MIN, CONSIGNA_GERM_HUM_MAX, CONSIGNA_GERM_CO2_MAX);
+      consignasLoadBancoPrefs(prefs, FASE_VEG,
+        "tmin", "tmax", "hmin", "hmax", "co2max",
+        CONSIGNA_DEFAULT_TEMP_MIN, CONSIGNA_DEFAULT_TEMP_MAX,
+        CONSIGNA_DEFAULT_HUM_MIN, CONSIGNA_DEFAULT_HUM_MAX, CONSIGNA_DEFAULT_CO2_MAX);
+      consignasLoadBancoPrefs(prefs, FASE_FLORA,
+        "f_tmin", "f_tmax", "f_hmin", "f_hmax", "f_co2max",
+        CONSIGNA_FLORA_TEMP_MIN, CONSIGNA_FLORA_TEMP_MAX,
+        CONSIGNA_FLORA_HUM_MIN, CONSIGNA_FLORA_HUM_MAX, CONSIGNA_FLORA_CO2_MAX);
+      consignasLoadBancoPrefs(prefs, FASE_MADUR,
+        "m_tmin", "m_tmax", "m_hmin", "m_hmax", "m_co2max",
+        CONSIGNA_MADUR_TEMP_MIN, CONSIGNA_MADUR_TEMP_MAX,
+        CONSIGNA_MADUR_HUM_MIN, CONSIGNA_MADUR_HUM_MAX, CONSIGNA_MADUR_CO2_MAX);
+    }
     prefs.end();
   }
 
@@ -322,7 +378,13 @@ void Consignas_guardar() {
     Serial.println(F("Consignas: error abriendo NVS para guardar"));
     return;
   }
+  prefs.putUChar("fase_v", 2);
   prefs.putUChar("fase", consignasFase);
+  prefs.putFloat("g_tmin", consignasBanco[FASE_GERM][0]);
+  prefs.putFloat("g_tmax", consignasBanco[FASE_GERM][1]);
+  prefs.putFloat("g_hmin", consignasBanco[FASE_GERM][2]);
+  prefs.putFloat("g_hmax", consignasBanco[FASE_GERM][3]);
+  prefs.putFloat("g_co2max", consignasBanco[FASE_GERM][4]);
   prefs.putFloat("tmin", consignasBanco[FASE_VEG][0]);
   prefs.putFloat("tmax", consignasBanco[FASE_VEG][1]);
   prefs.putFloat("hmin", consignasBanco[FASE_VEG][2]);
@@ -333,6 +395,11 @@ void Consignas_guardar() {
   prefs.putFloat("f_hmin", consignasBanco[FASE_FLORA][2]);
   prefs.putFloat("f_hmax", consignasBanco[FASE_FLORA][3]);
   prefs.putFloat("f_co2max", consignasBanco[FASE_FLORA][4]);
+  prefs.putFloat("m_tmin", consignasBanco[FASE_MADUR][0]);
+  prefs.putFloat("m_tmax", consignasBanco[FASE_MADUR][1]);
+  prefs.putFloat("m_hmin", consignasBanco[FASE_MADUR][2]);
+  prefs.putFloat("m_hmax", consignasBanco[FASE_MADUR][3]);
+  prefs.putFloat("m_co2max", consignasBanco[FASE_MADUR][4]);
   prefs.end();
   consignasDirty = false;
   Consignas_logActuales(F("Consignas: guardadas en NVS."));
@@ -649,9 +716,13 @@ void Pantalla_incMenuSeleccion(int delta) {
 void Pantalla_incConsignaValor(int delta) {
   float v;
   switch (pantallaConsignaSeleccionada) {
-    case 0:
-      Consignas_setFase(Consignas_getFase() == FASE_VEG ? FASE_FLORA : FASE_VEG);
+    case 0: {
+      int next = (int)Consignas_getFase() + (delta > 0 ? 1 : -1);
+      if (next < 0) next = FASE_NUM - 1;
+      if (next >= FASE_NUM) next = 0;
+      Consignas_setFase((uint8_t)next);
       break;
+    }
     case 1:
       v = Consignas_getTempMin() + 0.5f * delta;
       Consignas_setTempMin(v);
@@ -1445,7 +1516,15 @@ static void handleFasePost() {
   }
   String f = server.arg("fase");
   f.toUpperCase();
-  uint8_t fase = (f == "FLORA" || f == "1") ? FASE_FLORA : FASE_VEG;
+  uint8_t fase = FASE_VEG;
+  if (f == "GERM" || f == "0") fase = FASE_GERM;
+  else if (f == "VEG" || f == "1") fase = FASE_VEG;
+  else if (f == "FLOR" || f == "FLORA" || f == "2") fase = FASE_FLORA;
+  else if (f == "MADU" || f == "MADUR" || f == "3") fase = FASE_MADUR;
+  else {
+    server.send(400, F("application/json"), F("{\"error\":\"fase invalida\"}"));
+    return;
+  }
   Consignas_setFase(fase);
   Consignas_guardar();
   StaticJsonDocument<128> doc;
@@ -1528,8 +1607,10 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
   <div class="row" style="margin-bottom:10px">
     <span class="badge warn" id="fase">--</span>
     <span class="badge ok" id="vpd">VPD --</span>
+    <button class="btn" type="button" onclick="setFase('GERM')">GERM</button>
     <button class="btn" type="button" onclick="setFase('VEG')">VEG</button>
-    <button class="btn" type="button" onclick="setFase('FLORA')">FLORA</button>
+    <button class="btn" type="button" onclick="setFase('FLOR')">FLOR</button>
+    <button class="btn" type="button" onclick="setFase('MADU')">MADU</button>
   </div>
   <div id="avisos"></div>
   <div class="card"><h2>DHT Interior</h2><div id="dht-int"></div></div>
