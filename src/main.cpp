@@ -31,6 +31,7 @@ void setup() {
   Pantalla_init();
   Red_init();
   Actuadores_init();
+  Historial_init();
   Serial.println(F("--- Pantalla + ruleta + actuadores inalámbricos (ESP8266). ---\n"));
 }
 
@@ -142,6 +143,7 @@ void loop() {
 
   LecturaAire aire = leerAire();
   Actuadores_actualizar(interior, exterior, aire);
+  Historial_agregar(interior, aire);
 
   DatosCultivoWeb datosWeb;
   datosWeb.interior = interior;

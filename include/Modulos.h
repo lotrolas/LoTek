@@ -182,16 +182,16 @@ void Pantalla_actualizar(const LecturaDHT* interior, const LecturaDHT* exterior,
 void Pantalla_registrarAviso(uint8_t tipoAviso);
 void Pantalla_scrollAvisos(int delta);
 
-// Vista Consignas: 0=Fase, 1=Tmin, 2=Tmax, 3=Hmin, 4=Hmax, 5=CO2
-#define PANTALLA_CONSIGNA_ITEMS  6
+// Vista Consignas: 0=Fase, 1=Tmin, 2=Tmax, 3=Hmin, 4=Hmax, 5=CO2, 6=FotoH, 7=FotoIni
+#define PANTALLA_CONSIGNA_ITEMS  8
 int Pantalla_getConsignaSeleccionada();
 void Pantalla_setConsignaSeleccionada(int indice);
 void Pantalla_incConsignaValor(int delta);
 int Pantalla_getMenuSeleccionada();
 void Pantalla_incMenuSeleccion(int delta);
 
-// Vista Actuadores: 0-3 modos Vent/Hum/Int/Ext, 4 HyT, 5 HyH, 6 HyCO2
-#define PANTALLA_ACTUADOR_ITEMS  7
+// Vista Actuadores: 0-4 modos (Vent/Hum/Int/Ext/Luz), 5-7 hyst, 8-12 último octeto IP
+#define PANTALLA_ACTUADOR_ITEMS  13
 int Pantalla_getActuadorSeleccionado();
 void Pantalla_setActuadorSeleccionado(int indice);
 void Pantalla_incActuadorValor(int delta);
@@ -207,37 +207,42 @@ void Pantalla_incRtcValor(int delta);
 // =============================================================================
 
 // Misma red WiFi que la ESP32. Cada módulo ESP-01S con relé tiene su IP (asignada por el router o DHCP estático).
-#define RELAY_VENTILADOR_IP     "192.168.1.101"   // 1) Ventilador: bajar T / bajar H
-#define RELAY_HUMIDIFICADOR_IP  "192.168.1.102"   // 2) Humidificador: subir H
-#define RELAY_INTRACTOR_IP      "192.168.1.103"   // 3) Intractor: meter aire exterior (si T ext < T int y T alta o CO2 alto)
-#define RELAY_EXTRACTOR_IP      "192.168.1.104"   // 4) Extractor: expulsar aire caliente (T alta o CO2 alto)
+#define RELAY_VENTILADOR_IP     "192.168.1.101"   // 1) Ventilador
+#define RELAY_HUMIDIFICADOR_IP  "192.168.1.102"   // 2) Humidificador
+#define RELAY_INTRACTOR_IP      "192.168.1.103"   // 3) Intractor
+#define RELAY_EXTRACTOR_IP      "192.168.1.104"   // 4) Extractor
+#define RELAY_LUZ_IP            "192.168.1.105"   // 5) Luz (fotoperiodo)
 #define RELAY_PORT              80
-#define RELAY_PATH_ON           "on"              // Compatible con firmware_rele_esp8266; Tasmota: "cm?cmnd=Power%20On"
-#define RELAY_PATH_OFF          "off"             // Tasmota: "cm?cmnd=Power%20Off"
+#define RELAY_PATH_ON           "on"
+#define RELAY_PATH_OFF          "off"
 #define RELAY_HTTP_TIMEOUT_MS   2000
-#define RELAY_HTTP_RETRIES      1                 // reintentos adicionales tras el primer intento
-#define ACTUADOR_HYST_TEMP      1.0f              // Histéresis temperatura (°C) por defecto
-#define ACTUADOR_HYST_HUM       5.0f              // Histéresis humedad (%) por defecto
-#define ACTUADOR_HYST_CO2       100.0f            // Histéresis eCO2 (ppm) por defecto
+#define RELAY_HTTP_RETRIES      1
+#define ACTUADOR_HYST_TEMP      1.0f
+#define ACTUADOR_HYST_HUM       5.0f
+#define ACTUADOR_HYST_CO2       100.0f
+#define FOTO_INICIO_DEFAULT     6     // hora local de encendido de luces (0-23)
+#define FOTO_HORAS_GERM         18
+#define FOTO_HORAS_VEG          18
+#define FOTO_HORAS_FLORA        12
+#define FOTO_HORAS_MADUR        12
 
 enum ActuadorId : uint8_t {
   ACTUADOR_VENTILADOR = 0,
   ACTUADOR_HUMIDIFICADOR = 1,
   ACTUADOR_INTRACTOR = 2,
   ACTUADOR_EXTRACTOR = 3,
-  ACTUADOR_NUM = 4
+  ACTUADOR_LUZ = 4,
+  ACTUADOR_NUM = 5
 };
 
-// AUTO = lógica por consignas; ON/OFF = forzado manual
 enum ActuadorModo : uint8_t {
   ACT_MODO_AUTO = 0,
   ACT_MODO_ON = 1,
   ACT_MODO_OFF = 2
 };
 
-void Actuadores_init();   // Carga histéresis/modos desde NVS
+void Actuadores_init();
 void Actuadores_guardar();
-// Evalúa consignas + interior, exterior y aire (eCO2); envía ON/OFF a los cuatro relés por WiFi.
 void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire);
 bool Actuadores_estaOn(uint8_t id);
 bool Actuadores_ultimoOk(uint8_t id);
@@ -251,6 +256,33 @@ float Actuadores_getHystCO2();
 void Actuadores_setHystTemp(float v);
 void Actuadores_setHystHum(float v);
 void Actuadores_setHystCO2(float v);
+const char* Actuadores_getIp(uint8_t id);
+bool Actuadores_setIp(uint8_t id, const char* ip);
+void Actuadores_incIpUltimoOcteto(uint8_t id, int delta);
+uint8_t Actuadores_getFotoHoras();          // horas de luz de la fase actual
+void Actuadores_setFotoHoras(uint8_t h);   // 0-24, para fase actual
+uint8_t Actuadores_getFotoInicio();
+void Actuadores_setFotoInicio(uint8_t hora); // 0-23
+
+// =============================================================================
+// 6b) HISTORIAL (anillo en RAM para gráficos web)
+// =============================================================================
+
+#define HISTORIAL_MAX           144   // p.ej. 144 × 10 min ≈ 24 h
+#define HISTORIAL_PERIODO_MS    (10UL * 60UL * 1000UL)
+
+struct HistMuestra {
+  uint32_t epochSec;  // segundos desde 2000-01-01 si hay RTC; si no, millis/1000
+  float t;
+  float h;
+  float vpd;
+  uint16_t eco2;
+};
+
+void Historial_init();
+void Historial_agregar(const LecturaDHT& interior, const LecturaAire& aire);
+uint16_t Historial_count();
+bool Historial_get(uint16_t logicalNewestFirst, HistMuestra* out);
 
 // =============================================================================
 // 7) RED (WiFi + servidor web para móvil)

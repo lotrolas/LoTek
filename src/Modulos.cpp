@@ -743,6 +743,20 @@ void Pantalla_incConsignaValor(int delta) {
       v = Consignas_getCO2Max() + 50.0f * delta;
       Consignas_setCO2Max(v);
       break;
+    case 6: {
+      int h = (int)Actuadores_getFotoHoras() + (delta > 0 ? 1 : -1);
+      if (h < 0) h = 24;
+      if (h > 24) h = 0;
+      Actuadores_setFotoHoras((uint8_t)h);
+      break;
+    }
+    case 7: {
+      int h = (int)Actuadores_getFotoInicio() + (delta > 0 ? 1 : -1);
+      if (h < 0) h = 23;
+      if (h > 23) h = 0;
+      Actuadores_setFotoInicio((uint8_t)h);
+      break;
+    }
   }
 }
 
@@ -762,12 +776,14 @@ void Pantalla_incActuadorValor(int delta) {
     Actuadores_setModo((uint8_t)sel, (uint8_t)m);
     return;
   }
-  if (sel == 4)
+  if (sel == 5)
     Actuadores_setHystTemp(Actuadores_getHystTemp() + 0.5f * delta);
-  else if (sel == 5)
-    Actuadores_setHystHum(Actuadores_getHystHum() + 1.0f * delta);
   else if (sel == 6)
+    Actuadores_setHystHum(Actuadores_getHystHum() + 1.0f * delta);
+  else if (sel == 7)
     Actuadores_setHystCO2(Actuadores_getHystCO2() + 50.0f * delta);
+  else if (sel >= 8 && sel < 8 + ACTUADOR_NUM)
+    Actuadores_incIpUltimoOcteto((uint8_t)(sel - 8), delta);
 }
 
 int Pantalla_getRtcSeleccionado() { return pantallaRtcSeleccionado; }
@@ -935,8 +951,14 @@ static void dibujarVistaConsignas() {
       const char* pref = i == 1 ? "Tmin" : i == 2 ? "Tmax" : i == 3 ? "Hmin" : "Hmax";
       snprintf(buf, sizeof(buf), "%s %.1f%s", pref, (double)v, (i <= 2) ? "C" : "%");
       drawText(8, y, buf);
-    } else {
+    } else if (i == 5) {
       snprintf(buf, sizeof(buf), "CO2 %.0f ppm", (double)Consignas_getCO2Max());
+      drawText(8, y, buf);
+    } else if (i == 6) {
+      snprintf(buf, sizeof(buf), "Foto %uh", (unsigned)Actuadores_getFotoHoras());
+      drawText(8, y, buf);
+    } else {
+      snprintf(buf, sizeof(buf), "Ini %02uh", (unsigned)Actuadores_getFotoInicio());
       drawText(8, y, buf);
     }
   }
@@ -970,12 +992,18 @@ static void dibujarVistaActuadores() {
       const char* st = Actuadores_estaOn((uint8_t)i) ? "ON" : "OFF";
       const char* ok = Actuadores_ultimoOk((uint8_t)i) ? "OK" : "ERR";
       snprintf(buf, sizeof(buf), "%s %s %s %s", Actuadores_nombreCorto((uint8_t)i), modoStr, st, ok);
-    } else if (i == 4) {
-      snprintf(buf, sizeof(buf), "HyT %.1fC", (double)Actuadores_getHystTemp());
     } else if (i == 5) {
+      snprintf(buf, sizeof(buf), "HyT %.1fC", (double)Actuadores_getHystTemp());
+    } else if (i == 6) {
       snprintf(buf, sizeof(buf), "HyH %.0f%%", (double)Actuadores_getHystHum());
-    } else {
+    } else if (i == 7) {
       snprintf(buf, sizeof(buf), "HyCO2 %.0f", (double)Actuadores_getHystCO2());
+    } else {
+      uint8_t id = (uint8_t)(i - 8);
+      const char* ip = Actuadores_getIp(id);
+      // Mostrar nombre + último octeto para caber en 128 px
+      const char* dot = strrchr(ip, '.');
+      snprintf(buf, sizeof(buf), "%sIP %s", Actuadores_nombreCorto(id), dot ? dot + 1 : ip);
     }
     drawText(8, y, buf);
   }
@@ -1060,17 +1088,120 @@ static float actuadorHystTemp = ACTUADOR_HYST_TEMP;
 static float actuadorHystHum = ACTUADOR_HYST_HUM;
 static float actuadorHystCO2 = ACTUADOR_HYST_CO2;
 static bool actuadoresDirty = false;
+static char actuadorIp[ACTUADOR_NUM][16];
+static uint8_t fotoHorasFase[FASE_NUM];
+static uint8_t fotoInicioH = FOTO_INICIO_DEFAULT;
 
-static const char* const ACTUADOR_IPS[ACTUADOR_NUM] = {
+static const char* const ACTUADOR_IP_DEFAULTS[ACTUADOR_NUM] = {
   RELAY_VENTILADOR_IP,
   RELAY_HUMIDIFICADOR_IP,
   RELAY_INTRACTOR_IP,
-  RELAY_EXTRACTOR_IP
+  RELAY_EXTRACTOR_IP,
+  RELAY_LUZ_IP
 };
 
 static const char* const ACTUADOR_NOMBRES[ACTUADOR_NUM] = {
-  "Vent", "Hum", "Int", "Ext"
+  "Vent", "Hum", "Int", "Ext", "Luz"
 };
+
+static uint8_t fotoHorasDefault(uint8_t fase) {
+  switch (fase) {
+    case FASE_GERM:  return FOTO_HORAS_GERM;
+    case FASE_FLORA: return FOTO_HORAS_FLORA;
+    case FASE_MADUR: return FOTO_HORAS_MADUR;
+    case FASE_VEG:
+    default:         return FOTO_HORAS_VEG;
+  }
+}
+
+static bool ipPareceValida(const char* ip) {
+  if (!ip) return false;
+  size_t n = strlen(ip);
+  if (n < 7 || n > 15) return false;
+  int dots = 0, digits = 0;
+  for (size_t i = 0; i < n; i++) {
+    char c = ip[i];
+    if (c == '.') {
+      if (digits == 0 || digits > 3) return false;
+      dots++;
+      digits = 0;
+    } else if (c >= '0' && c <= '9') {
+      digits++;
+    } else {
+      return false;
+    }
+  }
+  return dots == 3 && digits >= 1 && digits <= 3;
+}
+
+static void ipCopiar(uint8_t id, const char* src) {
+  if (id >= ACTUADOR_NUM || !src) return;
+  strncpy(actuadorIp[id], src, sizeof(actuadorIp[id]) - 1);
+  actuadorIp[id][sizeof(actuadorIp[id]) - 1] = '\0';
+}
+
+const char* Actuadores_getIp(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadorIp[id] : "";
+}
+
+bool Actuadores_setIp(uint8_t id, const char* ip) {
+  if (id >= ACTUADOR_NUM || !ipPareceValida(ip)) return false;
+  if (strcmp(actuadorIp[id], ip) == 0) return true;
+  ipCopiar(id, ip);
+  actuadoresDirty = true;
+  return true;
+}
+
+void Actuadores_incIpUltimoOcteto(uint8_t id, int delta) {
+  if (id >= ACTUADOR_NUM || delta == 0) return;
+  char* ip = actuadorIp[id];
+  char* last = strrchr(ip, '.');
+  if (!last || !last[1]) return;
+  int oct = atoi(last + 1) + delta;
+  if (oct < 1) oct = 254;
+  if (oct > 254) oct = 1;
+  snprintf(last + 1, sizeof(actuadorIp[id]) - (size_t)(last + 1 - ip), "%d", oct);
+  actuadoresDirty = true;
+}
+
+uint8_t Actuadores_getFotoHoras() {
+  uint8_t f = Consignas_getFase();
+  if (f >= FASE_NUM) f = FASE_VEG;
+  return fotoHorasFase[f];
+}
+
+void Actuadores_setFotoHoras(uint8_t h) {
+  if (h > 24) h = 24;
+  uint8_t f = Consignas_getFase();
+  if (f >= FASE_NUM) f = FASE_VEG;
+  if (fotoHorasFase[f] == h) return;
+  fotoHorasFase[f] = h;
+  actuadoresDirty = true;
+}
+
+uint8_t Actuadores_getFotoInicio() { return fotoInicioH; }
+
+void Actuadores_setFotoInicio(uint8_t hora) {
+  if (hora > 23) hora = 23;
+  if (fotoInicioH == hora) return;
+  fotoInicioH = hora;
+  actuadoresDirty = true;
+}
+
+static bool fotoQuiereLuzOn() {
+  uint8_t horas = Actuadores_getFotoHoras();
+  if (horas == 0) return false;
+  if (horas >= 24) return true;
+  if (!RTC_estaOK()) return false;
+  uint8_t h = 0, m = 0;
+  RTC_obtener(nullptr, nullptr, nullptr, &h, &m, nullptr);
+  int nowMin = (int)h * 60 + (int)m;
+  int startMin = (int)fotoInicioH * 60;
+  int endMin = startMin + (int)horas * 60;
+  if (endMin <= 24 * 60)
+    return nowMin >= startMin && nowMin < endMin;
+  return nowMin >= startMin || nowMin < (endMin - 24 * 60);
+}
 
 bool Actuadores_estaOn(uint8_t id) {
   return id < ACTUADOR_NUM ? actuadoresRt[id].on : false;
@@ -1130,7 +1261,7 @@ static int relayHttpGetOnce(const char* ip, const char* path) {
 // Envía ON/OFF con reintento. Solo actualiza estado local si HTTP responde 2xx/3xx.
 static bool enviarRelay(uint8_t id, bool on) {
   if (id >= ACTUADOR_NUM) return false;
-  const char* ip = ACTUADOR_IPS[id];
+  const char* ip = actuadorIp[id];
   const char* path = on ? RELAY_PATH_ON : RELAY_PATH_OFF;
   int code = 0;
 
@@ -1195,19 +1326,27 @@ void Actuadores_guardar() {
   prefs.putFloat("hyst_t", actuadorHystTemp);
   prefs.putFloat("hyst_h", actuadorHystHum);
   prefs.putFloat("hyst_c", actuadorHystCO2);
+  prefs.putUChar("foto_i", fotoInicioH);
   for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
     char key[8];
     snprintf(key, sizeof(key), "modo%u", (unsigned)i);
     prefs.putUChar(key, actuadorModo[i]);
+    snprintf(key, sizeof(key), "ip%u", (unsigned)i);
+    prefs.putString(key, actuadorIp[i]);
+  }
+  for (uint8_t f = 0; f < FASE_NUM; f++) {
+    char key[8];
+    snprintf(key, sizeof(key), "fh%u", (unsigned)f);
+    prefs.putUChar(key, fotoHorasFase[f]);
   }
   prefs.end();
   actuadoresDirty = false;
-  Serial.print(F("Actuadores: guardados NVS HyT="));
+  Serial.print(F("Actuadores: NVS HyT="));
   Serial.print(actuadorHystTemp, 1);
-  Serial.print(F(" HyH="));
-  Serial.print(actuadorHystHum, 0);
-  Serial.print(F(" HyCO2="));
-  Serial.println(actuadorHystCO2, 0);
+  Serial.print(F(" foto="));
+  Serial.print(Actuadores_getFotoHoras());
+  Serial.print(F("h@"));
+  Serial.println(fotoInicioH);
 }
 
 void Actuadores_init() {
@@ -1216,7 +1355,11 @@ void Actuadores_init() {
     actuadoresRt[i].lastOk = true;
     actuadoresRt[i].lastHttpCode = 0;
     actuadorModo[i] = ACT_MODO_AUTO;
+    ipCopiar(i, ACTUADOR_IP_DEFAULTS[i]);
   }
+  for (uint8_t f = 0; f < FASE_NUM; f++)
+    fotoHorasFase[f] = fotoHorasDefault(f);
+  fotoInicioH = FOTO_INICIO_DEFAULT;
   actuadorHystTemp = ACTUADOR_HYST_TEMP;
   actuadorHystHum = ACTUADOR_HYST_HUM;
   actuadorHystCO2 = ACTUADOR_HYST_CO2;
@@ -1226,20 +1369,33 @@ void Actuadores_init() {
     actuadorHystTemp = prefs.getFloat("hyst_t", ACTUADOR_HYST_TEMP);
     actuadorHystHum = prefs.getFloat("hyst_h", ACTUADOR_HYST_HUM);
     actuadorHystCO2 = prefs.getFloat("hyst_c", ACTUADOR_HYST_CO2);
+    fotoInicioH = prefs.getUChar("foto_i", FOTO_INICIO_DEFAULT);
     for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
       char key[8];
       snprintf(key, sizeof(key), "modo%u", (unsigned)i);
       uint8_t m = prefs.getUChar(key, ACT_MODO_AUTO);
       if (m > ACT_MODO_OFF) m = ACT_MODO_AUTO;
       actuadorModo[i] = m;
+      snprintf(key, sizeof(key), "ip%u", (unsigned)i);
+      String sip = prefs.getString(key, ACTUADOR_IP_DEFAULTS[i]);
+      if (ipPareceValida(sip.c_str()))
+        ipCopiar(i, sip.c_str());
+    }
+    for (uint8_t f = 0; f < FASE_NUM; f++) {
+      char key[8];
+      snprintf(key, sizeof(key), "fh%u", (unsigned)f);
+      uint8_t h = prefs.getUChar(key, fotoHorasDefault(f));
+      if (h > 24) h = 24;
+      fotoHorasFase[f] = h;
     }
     prefs.end();
   }
+  if (fotoInicioH > 23) fotoInicioH = FOTO_INICIO_DEFAULT;
   actuadorHystTemp = clampf(actuadorHystTemp, 0.5f, 10.0f);
   actuadorHystHum = clampf(actuadorHystHum, 1.0f, 30.0f);
   actuadorHystCO2 = clampf(actuadorHystCO2, 50.0f, 1000.0f);
   actuadoresDirty = false;
-  Serial.println(F("Actuadores: HTTP + modos/histéresis (NVS) listos"));
+  Serial.println(F("Actuadores: IPs/foto/modos/histéresis (NVS) listos"));
 }
 
 void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire) {
@@ -1252,6 +1408,10 @@ void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterio
     else if (actuadorModo[i] == ACT_MODO_OFF)
       aplicarRelay(i, false);
   }
+
+  // Luz AUTO: solo RTC / fotoperiodo (no depende del DHT)
+  if (actuadorModo[ACTUADOR_LUZ] == ACT_MODO_AUTO)
+    aplicarRelay(ACTUADOR_LUZ, fotoQuiereLuzOn());
 
   if (!interior.ok) return;
   float t = interior.temperatura;
@@ -1302,6 +1462,70 @@ void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterio
     else if (cooling_off_hyst && co2_off_hyst)
       aplicarRelay(ACTUADOR_EXTRACTOR, false);
   }
+}
+
+// =============================================================================
+// 6b) HISTORIAL (anillo en RAM)
+// =============================================================================
+
+static HistMuestra histBuf[HISTORIAL_MAX];
+static uint16_t histHead = 0;
+static uint16_t histCount = 0;
+static uint32_t histLastMs = 0;
+static bool histTienePrimera = false;
+
+static uint32_t historialEpochSec() {
+  if (!RTC_estaOK())
+    return (uint32_t)(millis() / 1000UL);
+  uint16_t y = 2000;
+  uint8_t mo = 1, d = 1, h = 0, mi = 0, s = 0;
+  RTC_obtener(&y, &mo, &d, &h, &mi, &s);
+  if (y < 2000) y = 2000;
+  static const uint8_t DIM[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+  uint32_t days = 0;
+  for (uint16_t yy = 2000; yy < y; yy++)
+    days += ((yy % 4) == 0) ? 366 : 365;
+  for (uint8_t m = 1; m < mo && m <= 12; m++) {
+    days += DIM[m - 1];
+    if (m == 2 && (y % 4) == 0) days++;
+  }
+  if (d > 0) days += (uint32_t)(d - 1);
+  return days * 86400UL + (uint32_t)h * 3600UL + (uint32_t)mi * 60UL + (uint32_t)s;
+}
+
+void Historial_init() {
+  histHead = 0;
+  histCount = 0;
+  histLastMs = 0;
+  histTienePrimera = false;
+  Serial.println(F("Historial: anillo RAM listo"));
+}
+
+void Historial_agregar(const LecturaDHT& interior, const LecturaAire& aire) {
+  if (!interior.ok) return;
+  uint32_t now = millis();
+  if (histTienePrimera && (now - histLastMs) < HISTORIAL_PERIODO_MS)
+    return;
+  HistMuestra m;
+  m.epochSec = historialEpochSec();
+  m.t = interior.temperaturaAvg;
+  m.h = interior.humedadAvg;
+  m.vpd = interior.vpd;
+  m.eco2 = aire.ok ? aire.eco2 : 0;
+  histBuf[histHead] = m;
+  histHead = (uint16_t)((histHead + 1) % HISTORIAL_MAX);
+  if (histCount < HISTORIAL_MAX) histCount++;
+  histLastMs = now;
+  histTienePrimera = true;
+}
+
+uint16_t Historial_count() { return histCount; }
+
+bool Historial_get(uint16_t logicalNewestFirst, HistMuestra* out) {
+  if (!out || logicalNewestFirst >= histCount) return false;
+  uint16_t idx = (uint16_t)((histHead + HISTORIAL_MAX - 1 - logicalNewestFirst) % HISTORIAL_MAX);
+  *out = histBuf[idx];
+  return true;
 }
 
 // =============================================================================
@@ -1467,8 +1691,10 @@ static void enviarJSON() {
 
 static void handleActuadoresGet() {
   if (!requiereSesion(true)) return;
-  StaticJsonDocument<512> doc;
+  StaticJsonDocument<768> doc;
   doc["fase"] = Consignas_nombreFase();
+  doc["foto_horas"] = Actuadores_getFotoHoras();
+  doc["foto_inicio"] = Actuadores_getFotoInicio();
   JsonArray arr = doc.createNestedArray("actuadores");
   for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
     JsonObject o = arr.createNestedObject();
@@ -1478,6 +1704,7 @@ static void handleActuadoresGet() {
     o["on"] = Actuadores_estaOn(i);
     o["ok"] = Actuadores_ultimoOk(i);
     o["http"] = Actuadores_ultimoCodigoHttp(i);
+    o["ip"] = Actuadores_getIp(i);
   }
   String out;
   serializeJson(doc, out);
@@ -1532,6 +1759,113 @@ static void handleFasePost() {
   doc["fase"] = Consignas_nombreFase();
   String out;
   serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleIpsGet() {
+  if (!requiereSesion(true)) return;
+  StaticJsonDocument<512> doc;
+  doc["foto_horas"] = Actuadores_getFotoHoras();
+  doc["foto_inicio"] = Actuadores_getFotoInicio();
+  JsonArray arr = doc.createNestedArray("ips");
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    JsonObject o = arr.createNestedObject();
+    o["id"] = i;
+    o["nombre"] = Actuadores_nombreCorto(i);
+    o["ip"] = Actuadores_getIp(i);
+  }
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleIpsPost() {
+  if (!requiereSesion(true)) return;
+  if (!server.hasArg("id") || !server.hasArg("ip")) {
+    server.send(400, F("application/json"), F("{\"error\":\"Faltan id e ip\"}"));
+    return;
+  }
+  int id = server.arg("id").toInt();
+  String ip = server.arg("ip");
+  ip.trim();
+  if (id < 0 || id >= ACTUADOR_NUM || !Actuadores_setIp((uint8_t)id, ip.c_str())) {
+    server.send(400, F("application/json"), F("{\"error\":\"id o ip invalida\"}"));
+    return;
+  }
+  Actuadores_guardar();
+  StaticJsonDocument<192> doc;
+  doc["ok"] = true;
+  doc["id"] = id;
+  doc["ip"] = Actuadores_getIp((uint8_t)id);
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleFotoPost() {
+  if (!requiereSesion(true)) return;
+  bool any = false;
+  if (server.hasArg("horas")) {
+    int h = server.arg("horas").toInt();
+    if (h < 0 || h > 24) {
+      server.send(400, F("application/json"), F("{\"error\":\"horas 0-24\"}"));
+      return;
+    }
+    Actuadores_setFotoHoras((uint8_t)h);
+    any = true;
+  }
+  if (server.hasArg("inicio")) {
+    int ini = server.arg("inicio").toInt();
+    if (ini < 0 || ini > 23) {
+      server.send(400, F("application/json"), F("{\"error\":\"inicio 0-23\"}"));
+      return;
+    }
+    Actuadores_setFotoInicio((uint8_t)ini);
+    any = true;
+  }
+  if (!any) {
+    server.send(400, F("application/json"), F("{\"error\":\"Falta horas o inicio\"}"));
+    return;
+  }
+  Actuadores_guardar();
+  StaticJsonDocument<128> doc;
+  doc["ok"] = true;
+  doc["foto_horas"] = Actuadores_getFotoHoras();
+  doc["foto_inicio"] = Actuadores_getFotoInicio();
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleHistorialGet() {
+  if (!requiereSesion(true)) return;
+  uint16_t n = Historial_count();
+  String out;
+  out.reserve((size_t)n * 56 + 80);
+  out += F("{\"count\":");
+  out += n;
+  out += F(",\"periodo_ms\":");
+  out += (unsigned long)HISTORIAL_PERIODO_MS;
+  out += F(",\"samples\":[");
+  for (uint16_t i = 0; i < n; i++) {
+    // oldest first para el gráfico
+    uint16_t newestIdx = (uint16_t)(n - 1 - i);
+    HistMuestra m;
+    if (!Historial_get(newestIdx, &m)) continue;
+    if (i) out += ',';
+    out += F("{\"ts\":");
+    out += m.epochSec;
+    out += F(",\"t\":");
+    out += String(m.t, 1);
+    out += F(",\"h\":");
+    out += String(m.h, 1);
+    out += F(",\"vpd\":");
+    out += String(m.vpd, 2);
+    out += F(",\"eco2\":");
+    out += m.eco2;
+    out += '}';
+  }
+  out += F("]}");
   server.send(200, F("application/json"), out);
 }
 
@@ -1599,6 +1933,8 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
     .act{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0;padding-bottom:8px;border-bottom:1px solid #30363d}
     .act:last-child{border-bottom:0}
     .name{min-width:42px;font-weight:600}
+    input[type=text],input[type=number]{background:#0d1117;border:1px solid #30363d;color:#e6edf3;border-radius:6px;padding:6px 8px;width:140px}
+    canvas{width:100%;height:160px;background:#0d1117;border-radius:6px;border:1px solid #30363d}
   </style>
 </head>
 <body>
@@ -1617,7 +1953,18 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
   <div class="card"><h2>DHT Exterior</h2><div id="dht-ext"></div></div>
   <div class="card"><h2>Humedad suelo (FC-28)</h2><div id="suelo"></div></div>
   <div class="card"><h2>Calidad aire (ENS160)</h2><div id="aire"></div></div>
+  <div class="card"><h2>Historial (~24 h)</h2><canvas id="chart" width="600" height="160"></canvas><div class="muted" id="histInfo">Cargando…</div></div>
+  <div class="card"><h2>Fotoperiodo</h2>
+    <div class="row">
+      <label class="muted">Horas luz</label>
+      <input type="number" id="fotoH" min="0" max="24" step="1">
+      <label class="muted">Inicio</label>
+      <input type="number" id="fotoI" min="0" max="23" step="1">
+      <button class="btn" type="button" onclick="saveFoto()">Guardar</button>
+    </div>
+  </div>
   <div class="card"><h2>Actuadores</h2><div id="acts" class="muted">Cargando…</div></div>
+  <div class="card"><h2>IPs de relés</h2><div id="ips" class="muted">Cargando…</div></div>
   <p style="margin-top:12px"><a href="/wifi" style="color:#8b949e;font-size:0.9rem">WiFi</a>
   · <a href="/logout" style="color:#8b949e;font-size:0.9rem">Cerrar sesión</a></p>
   <script>
@@ -1626,16 +1973,30 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
     function setFase(f){
       fetch('/api/fase',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'fase='+encodeURIComponent(f)})
         .then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); })
-        .then(()=>{ actualizar(); actRefresh(); });
+        .then(()=>{ actualizar(); actRefresh(); ipsRefresh(); });
     }
     function setModo(id,modo){
       fetch('/api/actuadores',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'id='+id+'&modo='+modo})
         .then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); })
         .then(()=>actRefresh());
     }
+    function saveFoto(){
+      var h=document.getElementById('fotoH').value, i=document.getElementById('fotoI').value;
+      fetch('/api/foto',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'horas='+encodeURIComponent(h)+'&inicio='+encodeURIComponent(i)})
+        .then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); })
+        .then(function(d){ if(d){ document.getElementById('fotoH').value=d.foto_horas; document.getElementById('fotoI').value=d.foto_inicio; }});
+    }
+    function saveIp(id){
+      var ip=document.getElementById('ip'+id).value;
+      fetch('/api/ips',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'id='+id+'&ip='+encodeURIComponent(ip)})
+        .then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); })
+        .then(()=>ipsRefresh());
+    }
     function actRefresh(){
       fetch('/api/actuadores',{credentials:'same-origin'}).then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); }).then(d=>{
         if(!d||!d.actuadores) return;
+        if(d.foto_horas!=null) document.getElementById('fotoH').value=d.foto_horas;
+        if(d.foto_inicio!=null) document.getElementById('fotoI').value=d.foto_inicio;
         var h='';
         d.actuadores.forEach(function(a){
           h+='<div class="act"><span class="name">'+a.nombre+'</span>';
@@ -1647,6 +2008,44 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
           h+='</div>';
         });
         document.getElementById('acts').innerHTML=h;
+      }).catch(function(){});
+    }
+    function ipsRefresh(){
+      fetch('/api/ips',{credentials:'same-origin'}).then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); }).then(d=>{
+        if(!d||!d.ips) return;
+        var h='';
+        d.ips.forEach(function(a){
+          h+='<div class="row"><span class="name">'+a.nombre+'</span>';
+          h+='<input type="text" id="ip'+a.id+'" value="'+a.ip+'" maxlength="15">';
+          h+='<button class="btn" type="button" onclick="saveIp('+a.id+')">OK</button></div>';
+        });
+        document.getElementById('ips').innerHTML=h;
+      }).catch(function(){});
+    }
+    function drawHist(samples){
+      var c=document.getElementById('chart'), ctx=c.getContext('2d');
+      var W=c.width, H=c.height;
+      ctx.clearRect(0,0,W,H);
+      if(!samples||!samples.length){ document.getElementById('histInfo').textContent='Sin muestras aún'; return; }
+      var n=samples.length, tMin=1e9,tMax=-1e9,hMin=1e9,hMax=-1e9;
+      for(var i=0;i<n;i++){ var s=samples[i]; if(s.t<tMin)tMin=s.t; if(s.t>tMax)tMax=s.t; if(s.h<hMin)hMin=s.h; if(s.h>hMax)hMax=s.h; }
+      if(tMax-tMin<1){ tMin-=0.5; tMax+=0.5; }
+      if(hMax-hMin<1){ hMin-=0.5; hMax+=0.5; }
+      function X(i){ return 8+(W-16)*(n===1?0.5:i/(n-1)); }
+      function Yt(v){ return H-10-(H-20)*((v-tMin)/(tMax-tMin)); }
+      function Yh(v){ return H-10-(H-20)*((v-hMin)/(hMax-hMin)); }
+      ctx.strokeStyle='#30363d'; ctx.beginPath(); ctx.moveTo(0,H/2); ctx.lineTo(W,H/2); ctx.stroke();
+      ctx.strokeStyle='#7ee787'; ctx.beginPath();
+      for(i=0;i<n;i++){ var x=X(i),y=Yt(samples[i].t); if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+      ctx.stroke();
+      ctx.strokeStyle='#58a6ff'; ctx.beginPath();
+      for(i=0;i<n;i++){ x=X(i); y=Yh(samples[i].h); if(i===0)ctx.moveTo(x,y); else ctx.lineTo(x,y); }
+      ctx.stroke();
+      document.getElementById('histInfo').textContent=n+' pts · T '+fmt(tMin)+'–'+fmt(tMax)+' °C · H '+fmt(hMin)+'–'+fmt(hMax)+' % (verde=T, azul=H)';
+    }
+    function histRefresh(){
+      fetch('/api/historial',{credentials:'same-origin'}).then(r=>{ if(r.status===401){location.href='/login';return;} return r.json(); }).then(d=>{
+        if(!d) return; drawHist(d.samples||[]);
       }).catch(function(){});
     }
     function actualizar(){
@@ -1683,8 +2082,11 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
     }
     actualizar();
     actRefresh();
+    ipsRefresh();
+    histRefresh();
     setInterval(actualizar,5000);
     setInterval(actRefresh,5000);
+    setInterval(histRefresh,60000);
   </script>
 </body>
 </html>
@@ -1948,6 +2350,10 @@ void Red_init() {
   server.on("/api/actuadores", HTTP_GET, handleActuadoresGet);
   server.on("/api/actuadores", HTTP_POST, handleActuadoresPost);
   server.on("/api/fase", HTTP_POST, handleFasePost);
+  server.on("/api/ips", HTTP_GET, handleIpsGet);
+  server.on("/api/ips", HTTP_POST, handleIpsPost);
+  server.on("/api/foto", HTTP_POST, handleFotoPost);
+  server.on("/api/historial", HTTP_GET, handleHistorialGet);
   server.on("/wifi", HTTP_GET, handleWifiGet);
   server.on("/wifi", HTTP_POST, handleWifiPost);
   server.on("/api/wifi", HTTP_GET, handleWifiApi);
