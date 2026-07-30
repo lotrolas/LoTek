@@ -68,7 +68,15 @@ void loop() {
       else
         Pantalla_setConsignaSeleccionada(Pantalla_getConsignaSeleccionada() + 1);
     }
-  } else if (vista == PANTALLA_VISTA_ACTUADORES || vista == PANTALLA_VISTA_RTC) {
+  } else if (vista == PANTALLA_VISTA_ACTUADORES) {
+    if (rot != 0) Pantalla_incActuadorValor(rot);
+    if (btn) {
+      if (Pantalla_getActuadorSeleccionado() >= PANTALLA_ACTUADOR_ITEMS - 1)
+        Pantalla_setVista(PANTALLA_VISTA_MENU);
+      else
+        Pantalla_setActuadorSeleccionado(Pantalla_getActuadorSeleccionado() + 1);
+    }
+  } else if (vista == PANTALLA_VISTA_RTC) {
     if (btn) Pantalla_setVista(PANTALLA_VISTA_MENU);
   }
 

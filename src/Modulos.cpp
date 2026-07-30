@@ -395,6 +395,7 @@ static int pantallaVista = PANTALLA_VISTA_INICIO;
 static int pantallaScrollAvisos = 0;
 static int pantallaConsignaSeleccionada = 0;
 static int pantallaMenuSeleccionada = 0;
+static int pantallaActuadorSeleccionado = 0;
 // Ajuste fino de geometría para evitar recortes en algunos módulos ST7565.
 static const int LCD_X_OFFSET = 0;
 static const int LCD_Y_MAX_TEXT = 60;
@@ -422,14 +423,18 @@ void Pantalla_init() {
 void Pantalla_setVista(int vista) {
   if (vista < 0 || vista >= PANTALLA_NUM_VISTAS)
     return;
-  // Al salir de Consignas, persistir cambios en NVS (evita desgaste por cada click de ruleta).
+  // Al salir de Consignas/Actuadores, persistir cambios en NVS.
   if (pantallaVista == PANTALLA_VISTA_CONSIGNAS && vista != PANTALLA_VISTA_CONSIGNAS)
     Consignas_guardar();
+  if (pantallaVista == PANTALLA_VISTA_ACTUADORES && vista != PANTALLA_VISTA_ACTUADORES)
+    Actuadores_guardar();
   pantallaVista = vista;
   if (vista == PANTALLA_VISTA_AVISOS)
     pantallaScrollAvisos = 0;
   if (vista == PANTALLA_VISTA_CONSIGNAS)
     pantallaConsignaSeleccionada = 0;
+  if (vista == PANTALLA_VISTA_ACTUADORES)
+    pantallaActuadorSeleccionado = 0;
   if (vista == PANTALLA_VISTA_MENU)
     pantallaMenuSeleccionada = 0;
 }
@@ -489,6 +494,30 @@ void Pantalla_incConsignaValor(int delta) {
       Consignas_setCO2Max(v);
       break;
   }
+}
+
+int Pantalla_getActuadorSeleccionado() { return pantallaActuadorSeleccionado; }
+void Pantalla_setActuadorSeleccionado(int indice) {
+  if (indice >= 0 && indice < PANTALLA_ACTUADOR_ITEMS)
+    pantallaActuadorSeleccionado = indice;
+}
+
+void Pantalla_incActuadorValor(int delta) {
+  if (delta == 0) return;
+  int sel = pantallaActuadorSeleccionado;
+  if (sel >= 0 && sel < ACTUADOR_NUM) {
+    int m = (int)Actuadores_getModo((uint8_t)sel) + (delta > 0 ? 1 : -1);
+    if (m < 0) m = 2;
+    if (m > 2) m = 0;
+    Actuadores_setModo((uint8_t)sel, (uint8_t)m);
+    return;
+  }
+  if (sel == 4)
+    Actuadores_setHystTemp(Actuadores_getHystTemp() + 0.5f * delta);
+  else if (sel == 5)
+    Actuadores_setHystHum(Actuadores_getHystHum() + 1.0f * delta);
+  else if (sel == 6)
+    Actuadores_setHystCO2(Actuadores_getHystCO2() + 50.0f * delta);
 }
 
 static void dibujarVistaEstado(const LecturaDHT* interior, const LecturaDHT* exterior,
@@ -600,16 +629,38 @@ static void dibujarVistaActuadores() {
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_6x10_tf);
   drawText(0, 10, "--- Actuadores ---");
+
+  const int visible = 5;
+  int start = pantallaActuadorSeleccionado - 2;
+  if (start < 0) start = 0;
+  int maxStart = PANTALLA_ACTUADOR_ITEMS - visible;
+  if (maxStart < 0) maxStart = 0;
+  if (start > maxStart) start = maxStart;
+
   char buf[28];
-  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
-    int y = 22 + i * 10;
-    const char* st = Actuadores_estaOn(i) ? "ON " : "OFF";
-    const char* ok = Actuadores_ultimoOk(i) ? "OK" : "ERR";
-    snprintf(buf, sizeof(buf), "%s %s %s", Actuadores_nombreCorto(i), st, ok);
-    drawText(0, y, buf);
+  for (int row = 0; row < visible; row++) {
+    int i = start + row;
+    if (i >= PANTALLA_ACTUADOR_ITEMS) break;
+    int y = 22 + row * 10;
+    if (i == pantallaActuadorSeleccionado) drawText(0, y, ">");
+
+    if (i < ACTUADOR_NUM) {
+      uint8_t modo = Actuadores_getModo((uint8_t)i);
+      const char* modoStr = (modo == ACT_MODO_ON) ? "On " : (modo == ACT_MODO_OFF) ? "Off" : "Aut";
+      const char* st = Actuadores_estaOn((uint8_t)i) ? "ON " : "OFF";
+      const char* ok = Actuadores_ultimoOk((uint8_t)i) ? "OK" : "ERR";
+      snprintf(buf, sizeof(buf), "%s %s %s%s", Actuadores_nombreCorto((uint8_t)i), modoStr, st, ok);
+    } else if (i == 4) {
+      snprintf(buf, sizeof(buf), "HyT %.1fC", (double)Actuadores_getHystTemp());
+    } else if (i == 5) {
+      snprintf(buf, sizeof(buf), "HyH %.0f%%", (double)Actuadores_getHystHum());
+    } else {
+      snprintf(buf, sizeof(buf), "HyCO2 %.0f", (double)Actuadores_getHystCO2());
+    }
+    drawText(8, y, buf);
   }
   u8g2.setFont(u8g2_font_5x7_tf);
-  drawText(0, 62, "Pulsar: menu  Largo: inicio");
+  drawText(0, 62, "Gira:valor Pulsar:sig");
   u8g2.sendBuffer();
 }
 
@@ -661,6 +712,8 @@ void Pantalla_actualizar(const LecturaDHT* interior, const LecturaDHT* exterior,
 // 6) ACTUADORES (relés inalámbricos ESP8266 por WiFi)
 // =============================================================================
 
+#define ACTUADORES_NVS_NS "actuadores"
+
 struct ActuadorRuntime {
   bool on;              // último estado confirmado por HTTP OK
   bool lastOk;          // último intento HTTP OK
@@ -668,6 +721,11 @@ struct ActuadorRuntime {
 };
 
 static ActuadorRuntime actuadoresRt[ACTUADOR_NUM];
+static uint8_t actuadorModo[ACTUADOR_NUM];
+static float actuadorHystTemp = ACTUADOR_HYST_TEMP;
+static float actuadorHystHum = ACTUADOR_HYST_HUM;
+static float actuadorHystCO2 = ACTUADOR_HYST_CO2;
+static bool actuadoresDirty = false;
 
 static const char* const ACTUADOR_IPS[ACTUADOR_NUM] = {
   RELAY_VENTILADOR_IP,
@@ -692,6 +750,31 @@ int Actuadores_ultimoCodigoHttp(uint8_t id) {
 const char* Actuadores_nombreCorto(uint8_t id) {
   return id < ACTUADOR_NUM ? ACTUADOR_NOMBRES[id] : "?";
 }
+uint8_t Actuadores_getModo(uint8_t id) {
+  return id < ACTUADOR_NUM ? actuadorModo[id] : ACT_MODO_AUTO;
+}
+float Actuadores_getHystTemp() { return actuadorHystTemp; }
+float Actuadores_getHystHum() { return actuadorHystHum; }
+float Actuadores_getHystCO2() { return actuadorHystCO2; }
+
+void Actuadores_setHystTemp(float v) {
+  float n = clampf(v, 0.5f, 10.0f);
+  if (n == actuadorHystTemp) return;
+  actuadorHystTemp = n;
+  actuadoresDirty = true;
+}
+void Actuadores_setHystHum(float v) {
+  float n = clampf(v, 1.0f, 30.0f);
+  if (n == actuadorHystHum) return;
+  actuadorHystHum = n;
+  actuadoresDirty = true;
+}
+void Actuadores_setHystCO2(float v) {
+  float n = clampf(v, 50.0f, 1000.0f);
+  if (n == actuadorHystCO2) return;
+  actuadorHystCO2 = n;
+  actuadoresDirty = true;
+}
 
 // Un intento HTTP GET a http://IP:PORT/path. Devuelve código HTTP o <=0 si falla.
 static int relayHttpGetOnce(const char* ip, const char* path) {
@@ -700,7 +783,6 @@ static int relayHttpGetOnce(const char* ip, const char* path) {
 
   WiFiClient client;
   HTTPClient http;
-  http.setConnectTimeout(RELAY_HTTP_TIMEOUT_MS);
   http.setTimeout(RELAY_HTTP_TIMEOUT_MS);
   if (!http.begin(client, url)) {
     http.end();
@@ -757,17 +839,87 @@ static void aplicarRelay(uint8_t id, bool wantOn) {
   enviarRelay(id, wantOn);
 }
 
+void Actuadores_setModo(uint8_t id, uint8_t modo) {
+  if (id >= ACTUADOR_NUM) return;
+  if (modo > ACT_MODO_OFF) modo = ACT_MODO_AUTO;
+  if (actuadorModo[id] == modo) return;
+  actuadorModo[id] = modo;
+  actuadoresDirty = true;
+  if (modo == ACT_MODO_ON)
+    aplicarRelay(id, true);
+  else if (modo == ACT_MODO_OFF)
+    aplicarRelay(id, false);
+}
+
+void Actuadores_guardar() {
+  if (!actuadoresDirty) return;
+  Preferences prefs;
+  if (!prefs.begin(ACTUADORES_NVS_NS, false)) {
+    Serial.println(F("Actuadores: error abriendo NVS para guardar"));
+    return;
+  }
+  prefs.putFloat("hyst_t", actuadorHystTemp);
+  prefs.putFloat("hyst_h", actuadorHystHum);
+  prefs.putFloat("hyst_c", actuadorHystCO2);
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    char key[8];
+    snprintf(key, sizeof(key), "modo%u", (unsigned)i);
+    prefs.putUChar(key, actuadorModo[i]);
+  }
+  prefs.end();
+  actuadoresDirty = false;
+  Serial.print(F("Actuadores: guardados NVS HyT="));
+  Serial.print(actuadorHystTemp, 1);
+  Serial.print(F(" HyH="));
+  Serial.print(actuadorHystHum, 0);
+  Serial.print(F(" HyCO2="));
+  Serial.println(actuadorHystCO2, 0);
+}
+
 void Actuadores_init() {
   for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
     actuadoresRt[i].on = false;
-    actuadoresRt[i].lastOk = true;   // sin error hasta el primer intento
+    actuadoresRt[i].lastOk = true;
     actuadoresRt[i].lastHttpCode = 0;
+    actuadorModo[i] = ACT_MODO_AUTO;
   }
-  Serial.println(F("Actuadores: HTTPClient + reintento listos"));
+  actuadorHystTemp = ACTUADOR_HYST_TEMP;
+  actuadorHystHum = ACTUADOR_HYST_HUM;
+  actuadorHystCO2 = ACTUADOR_HYST_CO2;
+
+  Preferences prefs;
+  if (prefs.begin(ACTUADORES_NVS_NS, true)) {
+    actuadorHystTemp = prefs.getFloat("hyst_t", ACTUADOR_HYST_TEMP);
+    actuadorHystHum = prefs.getFloat("hyst_h", ACTUADOR_HYST_HUM);
+    actuadorHystCO2 = prefs.getFloat("hyst_c", ACTUADOR_HYST_CO2);
+    for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+      char key[8];
+      snprintf(key, sizeof(key), "modo%u", (unsigned)i);
+      uint8_t m = prefs.getUChar(key, ACT_MODO_AUTO);
+      if (m > ACT_MODO_OFF) m = ACT_MODO_AUTO;
+      actuadorModo[i] = m;
+    }
+    prefs.end();
+  }
+  actuadorHystTemp = clampf(actuadorHystTemp, 0.5f, 10.0f);
+  actuadorHystHum = clampf(actuadorHystHum, 1.0f, 30.0f);
+  actuadorHystCO2 = clampf(actuadorHystCO2, 50.0f, 1000.0f);
+  actuadoresDirty = false;
+  Serial.println(F("Actuadores: HTTP + modos/histéresis (NVS) listos"));
 }
 
 void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterior, const LecturaAire& aire) {
-  if (!Red_estaConectada() || !interior.ok) return;
+  if (!Red_estaConectada()) return;
+
+  // Forzados manuales siempre (no requieren lectura interior)
+  for (uint8_t i = 0; i < ACTUADOR_NUM; i++) {
+    if (actuadorModo[i] == ACT_MODO_ON)
+      aplicarRelay(i, true);
+    else if (actuadorModo[i] == ACT_MODO_OFF)
+      aplicarRelay(i, false);
+  }
+
+  if (!interior.ok) return;
   float t = interior.temperatura;
   float h = interior.humedad;
   float tExt = exterior.ok ? exterior.temperatura : t;
@@ -779,35 +931,43 @@ void Actuadores_actualizar(const LecturaDHT& interior, const LecturaDHT& exterio
   bool need_cooling = (t >= tMax);
   bool need_fresh_air = (aire.ok && (float)eco2 >= co2Max);
   bool exterior_cooler = (tExt < t);
-  bool cooling_off_hyst = (t <= tMax - ACTUADOR_HYST_TEMP);
-  bool co2_off_hyst = (!aire.ok || (float)eco2 <= co2Max - ACTUADOR_HYST_CO2);
+  bool cooling_off_hyst = (t <= tMax - actuadorHystTemp);
+  bool co2_off_hyst = (!aire.ok || (float)eco2 <= co2Max - actuadorHystCO2);
 
-  // 1) Ventilador: ON si T >= Tmax, OFF si T <= Tmax - HYST
-  if (t >= tMax)
-    aplicarRelay(ACTUADOR_VENTILADOR, true);
-  else if (cooling_off_hyst)
-    aplicarRelay(ACTUADOR_VENTILADOR, false);
+  // 1) Ventilador AUTO
+  if (actuadorModo[ACTUADOR_VENTILADOR] == ACT_MODO_AUTO) {
+    if (t >= tMax)
+      aplicarRelay(ACTUADOR_VENTILADOR, true);
+    else if (cooling_off_hyst)
+      aplicarRelay(ACTUADOR_VENTILADOR, false);
+  }
 
-  // 2) Humidificador: ON si H <= Hmin, OFF si H >= Hmin + HYST
-  if (h <= hMin)
-    aplicarRelay(ACTUADOR_HUMIDIFICADOR, true);
-  else if (h >= hMin + ACTUADOR_HYST_HUM)
-    aplicarRelay(ACTUADOR_HUMIDIFICADOR, false);
+  // 2) Humidificador AUTO
+  if (actuadorModo[ACTUADOR_HUMIDIFICADOR] == ACT_MODO_AUTO) {
+    if (h <= hMin)
+      aplicarRelay(ACTUADOR_HUMIDIFICADOR, true);
+    else if (h >= hMin + actuadorHystHum)
+      aplicarRelay(ACTUADOR_HUMIDIFICADOR, false);
+  }
 
-  // 3) Intractor: (T alta O CO2 alto) Y exterior más frío
-  bool want_intractor = (need_cooling || need_fresh_air) && exterior_cooler;
-  bool intractor_off_cond = (cooling_off_hyst && co2_off_hyst) || !exterior_cooler;
-  if (want_intractor)
-    aplicarRelay(ACTUADOR_INTRACTOR, true);
-  else if (intractor_off_cond)
-    aplicarRelay(ACTUADOR_INTRACTOR, false);
+  // 3) Intractor AUTO
+  if (actuadorModo[ACTUADOR_INTRACTOR] == ACT_MODO_AUTO) {
+    bool want_intractor = (need_cooling || need_fresh_air) && exterior_cooler;
+    bool intractor_off_cond = (cooling_off_hyst && co2_off_hyst) || !exterior_cooler;
+    if (want_intractor)
+      aplicarRelay(ACTUADOR_INTRACTOR, true);
+    else if (intractor_off_cond)
+      aplicarRelay(ACTUADOR_INTRACTOR, false);
+  }
 
-  // 4) Extractor: T alta o CO2 alto
-  bool want_extractor = need_cooling || need_fresh_air;
-  if (want_extractor)
-    aplicarRelay(ACTUADOR_EXTRACTOR, true);
-  else if (cooling_off_hyst && co2_off_hyst)
-    aplicarRelay(ACTUADOR_EXTRACTOR, false);
+  // 4) Extractor AUTO
+  if (actuadorModo[ACTUADOR_EXTRACTOR] == ACT_MODO_AUTO) {
+    bool want_extractor = need_cooling || need_fresh_air;
+    if (want_extractor)
+      aplicarRelay(ACTUADOR_EXTRACTOR, true);
+    else if (cooling_off_hyst && co2_off_hyst)
+      aplicarRelay(ACTUADOR_EXTRACTOR, false);
+  }
 }
 
 // =============================================================================
