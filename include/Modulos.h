@@ -214,8 +214,12 @@ void Actuadores_setHystCO2(float v);
 // 7) RED (WiFi + servidor web para móvil)
 // =============================================================================
 
-#define WIFI_SSID       "TU_WIFI"      // Cambiar por tu SSID
-#define WIFI_PASSWORD   "TU_PASSWORD"  // Cambiar por tu contraseña
+#define WIFI_SSID       "TU_WIFI"      // Default / fallback si NVS vacío
+#define WIFI_PASSWORD   "TU_PASSWORD"  // Default / fallback si NVS vacío
+#define WIFI_AP_PREFIX  "LOTEK-"       // AP de emergencia: LOTEK-XXXX
+#define WIFI_AP_PASSWORD "loteksetup"  // Mín. 8 caracteres (WPA2)
+#define WIFI_CONNECT_TRIES 30          // *500 ms ≈ 15 s
+#define WIFI_RETRY_MS   60000UL        // Reintento STA en modo AP
 #define WEB_SERVER_PORT 80
 #define MDNS_HOSTNAME   "lotek-bakarrean"
 
@@ -238,7 +242,8 @@ struct DatosCultivoWeb {
 };
 
 void Red_init();
-bool Red_estaConectada();
+bool Red_estaConectada();   // STA asociada a la red doméstica
+bool Red_enAP();            // Modo AP de configuración
 void Red_actualizarDatos(const DatosCultivoWeb* datos);
 void Red_servir();
 

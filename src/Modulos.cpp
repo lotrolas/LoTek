@@ -647,9 +647,9 @@ static void dibujarVistaActuadores() {
     if (i < ACTUADOR_NUM) {
       uint8_t modo = Actuadores_getModo((uint8_t)i);
       const char* modoStr = (modo == ACT_MODO_ON) ? "On " : (modo == ACT_MODO_OFF) ? "Off" : "Aut";
-      const char* st = Actuadores_estaOn((uint8_t)i) ? "ON " : "OFF";
+      const char* st = Actuadores_estaOn((uint8_t)i) ? "ON" : "OFF";
       const char* ok = Actuadores_ultimoOk((uint8_t)i) ? "OK" : "ERR";
-      snprintf(buf, sizeof(buf), "%s %s %s%s", Actuadores_nombreCorto((uint8_t)i), modoStr, st, ok);
+      snprintf(buf, sizeof(buf), "%s %s %s %s", Actuadores_nombreCorto((uint8_t)i), modoStr, st, ok);
     } else if (i == 4) {
       snprintf(buf, sizeof(buf), "HyT %.1fC", (double)Actuadores_getHystTemp());
     } else if (i == 5) {
@@ -1192,7 +1192,8 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
   <div class="card"><h2>DHT Exterior</h2><div id="dht-ext"></div></div>
   <div class="card"><h2>Humedad suelo (FC-28)</h2><div id="suelo"></div></div>
   <div class="card"><h2>Calidad aire (ENS160)</h2><div id="aire"></div></div>
-  <p style="margin-top:12px"><a href="/logout" style="color:#8b949e;font-size:0.9rem">Cerrar sesión</a></p>
+  <p style="margin-top:12px"><a href="/wifi" style="color:#8b949e;font-size:0.9rem">WiFi</a>
+  · <a href="/logout" style="color:#8b949e;font-size:0.9rem">Cerrar sesión</a></p>
   <script>
     function fmt(v){ return v!=null?Number(v).toFixed(1):'--'; }
     function actualizar(){
@@ -1232,11 +1233,6 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 </html>
 )rawliteral";
 
-static void handleRoot() {
-  if (!requiereSesion(false)) return;
-  server.send_P(200, "text/html", PAGE_HTML);
-}
-
 static void handleLoginGet() {
   server.send_P(200, "text/html", PAGE_LOGIN_HTML);
 }
@@ -1275,40 +1271,238 @@ static void handleLogout() {
   server.send(302, F("text/plain"), F(""));
 }
 
-void Red_init() {
-  memset(sesiones, 0, sizeof(sesiones));
-  WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  Serial.print(F("WiFi conectando"));
+// ---- WiFi NVS + AP de emergencia ----
+
+#define WIFI_NVS_NS "wifi"
+
+static char wifiSsid[33];
+static char wifiPass[65];
+static bool wifiApMode = false;
+static bool wifiServerUp = false;
+static bool wifiRetrying = false;
+static uint32_t wifiLastRetryMs = 0;
+static uint32_t wifiRetryStartMs = 0;
+
+static void wifiLoadCredentials() {
+  wifiSsid[0] = '\0';
+  wifiPass[0] = '\0';
+  Preferences prefs;
+  if (prefs.begin(WIFI_NVS_NS, true)) {
+    String s = prefs.getString("ssid", "");
+    String p = prefs.getString("pass", "");
+    prefs.end();
+    if (s.length() > 0 && s.length() < (int)sizeof(wifiSsid)) {
+      s.toCharArray(wifiSsid, sizeof(wifiSsid));
+      p.toCharArray(wifiPass, sizeof(wifiPass));
+      return;
+    }
+  }
+  strncpy(wifiSsid, WIFI_SSID, sizeof(wifiSsid) - 1);
+  wifiSsid[sizeof(wifiSsid) - 1] = '\0';
+  strncpy(wifiPass, WIFI_PASSWORD, sizeof(wifiPass) - 1);
+  wifiPass[sizeof(wifiPass) - 1] = '\0';
+}
+
+static void wifiSaveCredentials(const char* ssid, const char* pass) {
+  Preferences prefs;
+  if (!prefs.begin(WIFI_NVS_NS, false)) return;
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass ? pass : "");
+  prefs.end();
+}
+
+static void wifiStartAP() {
+  wifiApMode = true;
+  WiFi.mode(WIFI_AP_STA);
+  uint8_t mac[6];
+  WiFi.macAddress(mac);
+  char apSsid[20];
+  snprintf(apSsid, sizeof(apSsid), "%s%02X%02X", WIFI_AP_PREFIX, mac[4], mac[5]);
+  WiFi.softAP(apSsid, WIFI_AP_PASSWORD);
+  IPAddress ip = WiFi.softAPIP();
+  Serial.println(F("WiFi AP de emergencia:"));
+  Serial.print(F("  SSID: "));
+  Serial.println(apSsid);
+  Serial.print(F("  Pass: "));
+  Serial.println(WIFI_AP_PASSWORD);
+  Serial.print(F("  Abre http://"));
+  Serial.print(ip);
+  Serial.println(F("/wifi"));
+}
+
+static bool wifiTrySTA(int maxTries) {
+  if (wifiSsid[0] == '\0') return false;
+  WiFi.mode(wifiApMode ? WIFI_AP_STA : WIFI_STA);
+  WiFi.begin(wifiSsid, wifiPass);
+  Serial.print(F("WiFi conectando a "));
+  Serial.print(wifiSsid);
   int n = 0;
-  while (WiFi.status() != WL_CONNECTED && n < 30) {
+  while (WiFi.status() != WL_CONNECTED && n < maxTries) {
     delay(500);
     Serial.print('.');
     n++;
   }
   Serial.println();
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println(F("WiFi fallo. Revisa SSID y contraseña en Modulos.h"));
-    return;
-  }
+  return WiFi.status() == WL_CONNECTED;
+}
+
+static void wifiOnStaOk() {
   Serial.print(F("WiFi OK. IP: "));
   Serial.println(WiFi.localIP());
+  if (wifiApMode) {
+    WiFi.softAPdisconnect(true);
+    wifiApMode = false;
+    WiFi.mode(WIFI_STA);
+    Serial.println(F("AP de emergencia cerrado"));
+  }
   if (MDNS.begin(MDNS_HOSTNAME)) {
     Serial.print(F("mDNS: http://"));
     Serial.print(MDNS_HOSTNAME);
     Serial.println(F(".local"));
   }
+}
+
+static const char PAGE_WIFI_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WiFi - LOTEK BAKARREAN</title>
+  <style>
+    body{font-family:system-ui,sans-serif;max-width:420px;margin:24px auto;padding:0 16px;background:#0d1117;color:#e6edf3}
+    h1{font-size:1.25rem} label{display:block;margin:12px 0 4px;color:#8b949e;font-size:0.9rem}
+    input{width:100%;padding:10px;border-radius:8px;border:1px solid #30363d;background:#161b22;color:#e6edf3;box-sizing:border-box}
+    button{margin-top:16px;width:100%;padding:12px;border:0;border-radius:8px;background:#238636;color:#fff;font-weight:600}
+    .info{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin:12px 0;font-size:0.9rem;color:#8b949e}
+    a{color:#58a6ff}
+  </style>
+</head>
+<body>
+  <h1>Configurar WiFi</h1>
+  <div class="info" id="status">Cargando…</div>
+  <form method="post" action="/wifi">
+    <label>SSID</label>
+    <input name="ssid" id="ssid" maxlength="32" required autocomplete="off">
+    <label>Contraseña</label>
+    <input name="pass" id="pass" type="password" maxlength="64" autocomplete="off">
+    <button type="submit">Guardar y reiniciar</button>
+  </form>
+  <p style="margin-top:16px"><a href="/">Volver</a></p>
+  <script>
+    fetch('/api/wifi',{credentials:'same-origin'}).then(r=>r.json()).then(d=>{
+      document.getElementById('ssid').value=d.ssid||'';
+      var t='Modo: '+(d.ap?'AP emergencia':'STA');
+      if(d.sta) t+=' · IP '+d.ip;
+      if(d.ap) t+=' · AP '+d.ap_ip;
+      document.getElementById('status').textContent=t;
+    }).catch(()=>{document.getElementById('status').textContent='Sin datos de estado';});
+  </script>
+</body>
+</html>
+)rawliteral";
+
+static void handleWifiGet() {
+  if (!wifiApMode && !requiereSesion(false)) return;
+  server.send_P(200, "text/html", PAGE_WIFI_HTML);
+}
+
+static void handleWifiApi() {
+  if (!wifiApMode) {
+    // API: 401 JSON si no hay sesión
+    String sid;
+    bool ok = false;
+    if (cookieSessionId(&sid)) {
+      uint32_t now = (uint32_t)millis();
+      for (int i = 0; i < numSesiones; i++) {
+        if (sesiones[i].usada && strcmp(sesiones[i].id, sid.c_str()) == 0 && now < sesiones[i].expires_ms) {
+          ok = true;
+          break;
+        }
+      }
+    }
+    if (!ok) {
+      server.send(401, F("application/json"), F("{\"error\":\"No autorizado\"}"));
+      return;
+    }
+  }
+  StaticJsonDocument<256> doc;
+  doc["ssid"] = wifiSsid;
+  doc["ap"] = wifiApMode;
+  doc["sta"] = (WiFi.status() == WL_CONNECTED);
+  if (WiFi.status() == WL_CONNECTED)
+    doc["ip"] = WiFi.localIP().toString();
+  if (wifiApMode)
+    doc["ap_ip"] = WiFi.softAPIP().toString();
+  String out;
+  serializeJson(doc, out);
+  server.send(200, F("application/json"), out);
+}
+
+static void handleWifiPost() {
+  if (!wifiApMode && !requiereSesion(false)) return;
+  String ssid = server.arg("ssid");
+  String pass = server.arg("pass");
+  ssid.trim();
+  if (ssid.length() == 0 || ssid.length() > 32) {
+    server.send(400, F("text/plain"), F("SSID invalido"));
+    return;
+  }
+  if (pass.length() > 64) {
+    server.send(400, F("text/plain"), F("Password demasiado larga"));
+    return;
+  }
+  wifiSaveCredentials(ssid.c_str(), pass.c_str());
+  server.send(200, F("text/html"),
+              F("<!DOCTYPE html><html><body style=\"font-family:sans-serif;background:#0d1117;color:#e6edf3;padding:24px\">"
+                "<p>WiFi guardado. Reiniciando…</p></body></html>"));
+  delay(700);
+  ESP.restart();
+}
+
+static void handleRoot() {
+  if (wifiApMode) {
+    server.sendHeader("Location", "/wifi", true);
+    server.send(302, F("text/plain"), F(""));
+    return;
+  }
+  if (!requiereSesion(false)) return;
+  server.send_P(200, "text/html", PAGE_HTML);
+}
+
+void Red_init() {
+  memset(sesiones, 0, sizeof(sesiones));
+  wifiLoadCredentials();
+  Serial.print(F("WiFi credenciales: "));
+  Serial.println(wifiSsid[0] ? wifiSsid : "(vacío)");
+
+  if (wifiTrySTA(WIFI_CONNECT_TRIES)) {
+    wifiOnStaOk();
+  } else {
+    Serial.println(F("WiFi STA fallo → AP de emergencia"));
+    wifiStartAP();
+  }
+
   server.on("/", handleRoot);
   server.on("/login", HTTP_GET, handleLoginGet);
   server.on("/login", HTTP_POST, handleLoginPost);
   server.on("/logout", handleLogout);
   server.on("/api/datos", enviarJSON);
+  server.on("/wifi", HTTP_GET, handleWifiGet);
+  server.on("/wifi", HTTP_POST, handleWifiPost);
+  server.on("/api/wifi", HTTP_GET, handleWifiApi);
   server.begin();
-  Serial.println(F("Servidor web en puerto 80. Login: /login (usuario y hash en Modulos.h)."));
+  wifiServerUp = true;
+  wifiLastRetryMs = millis();
+  Serial.println(F("Servidor web puerto 80. /wifi para configurar red."));
 }
 
 bool Red_estaConectada() {
   return WiFi.status() == WL_CONNECTED;
+}
+
+bool Red_enAP() {
+  return wifiApMode;
 }
 
 void Red_actualizarDatos(const DatosCultivoWeb* datos) {
@@ -1318,6 +1512,29 @@ void Red_actualizarDatos(const DatosCultivoWeb* datos) {
 }
 
 void Red_servir() {
-  if (Red_estaConectada())
-    server.handleClient();
+  if (!wifiServerUp) return;
+  server.handleClient();
+
+  if (!wifiApMode) return;
+
+  uint32_t now = millis();
+  if (!wifiRetrying && (now - wifiLastRetryMs >= WIFI_RETRY_MS) && wifiSsid[0] != '\0') {
+    wifiLastRetryMs = now;
+    wifiRetryStartMs = now;
+    wifiRetrying = true;
+    Serial.print(F("Reintento STA: "));
+    Serial.println(wifiSsid);
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.begin(wifiSsid, wifiPass);
+  }
+
+  if (wifiRetrying) {
+    if (WiFi.status() == WL_CONNECTED) {
+      wifiRetrying = false;
+      wifiOnStaOk();
+    } else if (now - wifiRetryStartMs >= (uint32_t)WIFI_CONNECT_TRIES * 500UL) {
+      wifiRetrying = false;
+      Serial.println(F("Reintento STA agotado; se mantiene AP"));
+    }
+  }
 }
