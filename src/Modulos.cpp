@@ -15,6 +15,7 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <ArduinoJson.h>
+#include <Preferences.h>
 #include "mbedtls/md.h"
 #include "esp_random.h"
 #include <string.h>
@@ -144,25 +145,118 @@ void RTC_ajustarCompilacion() {
 }
 
 // =============================================================================
-// 3) CONSIGNAS Y AVISOS (variables editables desde pantalla)
+// 3) CONSIGNAS Y AVISOS (variables editables desde pantalla + NVS)
 // =============================================================================
+
+#define CONSIGNAS_NVS_NS "consignas"
 
 static float consigna_temp_min = CONSIGNA_DEFAULT_TEMP_MIN;
 static float consigna_temp_max = CONSIGNA_DEFAULT_TEMP_MAX;
 static float consigna_hum_min = CONSIGNA_DEFAULT_HUM_MIN;
 static float consigna_hum_max = CONSIGNA_DEFAULT_HUM_MAX;
 static float consigna_co2_max = CONSIGNA_DEFAULT_CO2_MAX;
+static bool consignasDirty = false;
+
+static float clampf(float v, float lo, float hi) {
+  if (v < lo) return lo;
+  if (v > hi) return hi;
+  return v;
+}
+
+static void Consignas_logActuales(const __FlashStringHelper* prefijo) {
+  Serial.print(prefijo);
+  Serial.print(F(" Tmin="));
+  Serial.print(consigna_temp_min, 1);
+  Serial.print(F(" Tmax="));
+  Serial.print(consigna_temp_max, 1);
+  Serial.print(F(" Hmin="));
+  Serial.print(consigna_hum_min, 1);
+  Serial.print(F(" Hmax="));
+  Serial.print(consigna_hum_max, 1);
+  Serial.print(F(" CO2max="));
+  Serial.println(consigna_co2_max, 0);
+}
+
+void Consignas_init() {
+  Preferences prefs;
+  if (!prefs.begin(CONSIGNAS_NVS_NS, true)) {
+    Serial.println(F("Consignas: NVS no disponible, usando defaults"));
+    return;
+  }
+  consigna_temp_min = prefs.getFloat("tmin", CONSIGNA_DEFAULT_TEMP_MIN);
+  consigna_temp_max = prefs.getFloat("tmax", CONSIGNA_DEFAULT_TEMP_MAX);
+  consigna_hum_min = prefs.getFloat("hmin", CONSIGNA_DEFAULT_HUM_MIN);
+  consigna_hum_max = prefs.getFloat("hmax", CONSIGNA_DEFAULT_HUM_MAX);
+  consigna_co2_max = prefs.getFloat("co2max", CONSIGNA_DEFAULT_CO2_MAX);
+  prefs.end();
+
+  consigna_temp_min = clampf(consigna_temp_min, 5.0f, 35.0f);
+  consigna_temp_max = clampf(consigna_temp_max, 10.0f, 40.0f);
+  consigna_hum_min = clampf(consigna_hum_min, 0.0f, 99.0f);
+  consigna_hum_max = clampf(consigna_hum_max, 1.0f, 100.0f);
+  consigna_co2_max = clampf(consigna_co2_max, 400.0f, 5000.0f);
+  if (consigna_temp_min > consigna_temp_max)
+    consigna_temp_min = consigna_temp_max;
+  if (consigna_hum_min > consigna_hum_max)
+    consigna_hum_min = consigna_hum_max;
+
+  consignasDirty = false;
+  Consignas_logActuales(F("Consignas: cargadas desde NVS."));
+}
+
+void Consignas_guardar() {
+  if (!consignasDirty) return;
+  Preferences prefs;
+  if (!prefs.begin(CONSIGNAS_NVS_NS, false)) {
+    Serial.println(F("Consignas: error abriendo NVS para guardar"));
+    return;
+  }
+  prefs.putFloat("tmin", consigna_temp_min);
+  prefs.putFloat("tmax", consigna_temp_max);
+  prefs.putFloat("hmin", consigna_hum_min);
+  prefs.putFloat("hmax", consigna_hum_max);
+  prefs.putFloat("co2max", consigna_co2_max);
+  prefs.end();
+  consignasDirty = false;
+  Consignas_logActuales(F("Consignas: guardadas en NVS."));
+}
 
 float Consignas_getTempMin() { return consigna_temp_min; }
 float Consignas_getTempMax() { return consigna_temp_max; }
 float Consignas_getHumMin() { return consigna_hum_min; }
 float Consignas_getHumMax() { return consigna_hum_max; }
 float Consignas_getCO2Max() { return consigna_co2_max; }
-void Consignas_setTempMin(float v) { consigna_temp_min = v; }
-void Consignas_setTempMax(float v) { consigna_temp_max = v; }
-void Consignas_setHumMin(float v) { consigna_hum_min = v; }
-void Consignas_setHumMax(float v) { consigna_hum_max = v; }
-void Consignas_setCO2Max(float v) { consigna_co2_max = (v < 400.0f) ? 400.0f : ((v > 5000.0f) ? 5000.0f : v); }
+
+void Consignas_setTempMin(float v) {
+  float n = clampf(v, 5.0f, 35.0f);
+  if (n == consigna_temp_min) return;
+  consigna_temp_min = n;
+  consignasDirty = true;
+}
+void Consignas_setTempMax(float v) {
+  float n = clampf(v, 10.0f, 40.0f);
+  if (n == consigna_temp_max) return;
+  consigna_temp_max = n;
+  consignasDirty = true;
+}
+void Consignas_setHumMin(float v) {
+  float n = clampf(v, 0.0f, 99.0f);
+  if (n == consigna_hum_min) return;
+  consigna_hum_min = n;
+  consignasDirty = true;
+}
+void Consignas_setHumMax(float v) {
+  float n = clampf(v, 1.0f, 100.0f);
+  if (n == consigna_hum_max) return;
+  consigna_hum_max = n;
+  consignasDirty = true;
+}
+void Consignas_setCO2Max(float v) {
+  float n = clampf(v, 400.0f, 5000.0f);
+  if (n == consigna_co2_max) return;
+  consigna_co2_max = n;
+  consignasDirty = true;
+}
 
 void Avisos_evaluar(const LecturaDHT& interior, AvisosEstado* estado) {
   if (estado) {
@@ -325,8 +419,12 @@ void Pantalla_init() {
 }
 
 void Pantalla_setVista(int vista) {
-  if (vista >= 0 && vista < PANTALLA_NUM_VISTAS)
-    pantallaVista = vista;
+  if (vista < 0 || vista >= PANTALLA_NUM_VISTAS)
+    return;
+  // Al salir de Consignas, persistir cambios en NVS (evita desgaste por cada click de ruleta).
+  if (pantallaVista == PANTALLA_VISTA_CONSIGNAS && vista != PANTALLA_VISTA_CONSIGNAS)
+    Consignas_guardar();
+  pantallaVista = vista;
   if (vista == PANTALLA_VISTA_AVISOS)
     pantallaScrollAvisos = 0;
   if (vista == PANTALLA_VISTA_CONSIGNAS)
